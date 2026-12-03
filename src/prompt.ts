@@ -150,5 +150,6 @@ export function buildPrompts(messages: ChatMessage[], limits: HistoryLimits, inc
     fresh: [system && `System instructions:\n${system}`, history && `Conversation so far:\n\n${history}`, latest]
       .filter(Boolean).join("\n\n---\n\n"),
     reused: [system && `System instructions:\n${system}`, latest].filter(Boolean).join("\n\n---\n\n"),
+    ...(system ? { system } : {}),
   }
 }

@@ -123,6 +123,8 @@ export async function createSkillMirror(
       if (closed) return
       if (!mirrorable(skill)) continue
       const id = String(skill.id)
+      // Backstop is delivered per turn; a shared skill directory has no model scope.
+      if (id === "backstop") continue
       if (include && !include.has(id)) continue
       const source = String(skill.path)
       const virtual = source.startsWith("skill://")

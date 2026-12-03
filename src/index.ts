@@ -196,6 +196,7 @@ export default Plugin.define({
       try {
         mcp = await createMcpServer({
           ctx,
+          skills: options.skills,
           log,
           localService: () => readLocalService(),
           transport: options.mcpTransport === "http" ? "http" : "stdio",
@@ -285,11 +286,7 @@ export default Plugin.define({
       onUnsolicited: (turn) => {
         if (!disposed) void wakeSessionForUnsolicited(turn)
       },
-      mcp: mcp
-        ? {
-            servers: async (sessionKey) => mcp.issue(sessionKey),
-          }
-        : undefined,
+      mcp,
       additionalDirectories: skills ? [skills.root] : undefined,
       cmdSkillDir: skills?.agentsDir,
       cmdOrchestration: mcp !== undefined,
@@ -628,11 +625,14 @@ export default Plugin.define({
           await ctx.aisdk.hook("sdk", (evt) => {
             if (evt.package !== "acp") return
             if (!serverForProvider.has(evt.model.providerID as string)) return
-            const target = resolveModel(String(evt.model.modelID ?? ""))
-            if (!target) return
+            const initialModelID = String(evt.model.modelID ?? "")
+            if (!resolveModel(initialModelID)) return
             evt.sdk = {
-              languageModel: () =>
-                createAcpLanguageModel({
+              // OpenCode can reuse this SDK for another model on the same ACP server.
+              languageModel: (modelID: string = initialModelID) => {
+                const target = resolveModel(modelID)
+                if (!target) throw new Error(`Unknown ACP model: ${modelID}`)
+                return createAcpLanguageModel({
                   server: target.server,
                   model: target.model,
                   url: shim.url,
@@ -641,7 +641,8 @@ export default Plugin.define({
                   includeSystem: options.includeSystem,
                   historyTurns: options.historyTurns,
                   historyChars: options.historyChars,
-                }),
+                })
+              },
             }
           }),
         )

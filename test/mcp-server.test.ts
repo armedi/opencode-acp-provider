@@ -34,7 +34,7 @@ function context(overrides: Record<string, any> = {}) {
 
 async function start(ctx = context()) {
   const server = await createMcpServer({ ctx, transport: "http", log: () => {} })
-  const lease = server.issue("ses_caller")
+  const lease = await (await server.prepare("ses_caller")).open()
   const http = lease.servers[0]
   if (http.type !== "http") throw new Error("expected an HTTP MCP server")
   const token = http.headers.find((header) => header.name === "Authorization")?.value ?? ""
@@ -219,6 +219,59 @@ test("scopes session reads to the calling session", async () => {
     expect(JSON.stringify(other.body.result)).toContain("Permission denied")
   } finally {
     lease.release()
+    await server.close()
+  }
+})
+
+test("detects Backstop policy and only exposes the tool on eligible ACP leases", async () => {
+  let active: boolean | undefined
+  const server = await createMcpServer({
+    transport: "http",
+    ctx: context({
+      rpc: () => ({
+        async acpSession() {
+          if (active === undefined) throw new Error("Backstop RPC not registered")
+          return { active, skill: "Check the review criteria." }
+        },
+      }),
+      tool: {
+        list: async () => [{
+          id: "backstop_check",
+          description: "Check the current task.",
+          input: { type: "object", properties: { phase: { type: "string" } }, required: ["phase"] },
+          execute: async ({ phase }: { phase: string }, context: { sessionID: string }) => ({
+            content: JSON.stringify({ phase, sessionID: context.sessionID, action: "review" }),
+          }),
+        }],
+      },
+    }),
+  })
+  const defaultCatalog = await server.prepare("ses_caller")
+  const inactive = await defaultCatalog.open()
+  active = true
+  const activeCatalog = await server.prepare("ses_caller")
+  const lease = await activeCatalog.open()
+  const tokenFor = (lease: typeof inactive) => {
+    const transport = lease.servers[0]
+    if (transport.type !== "http") throw new Error("expected an HTTP lease")
+    return transport.headers[0].value
+  }
+  const list = (lease: typeof inactive) => rpc(server.url, tokenFor(lease), { jsonrpc: "2.0", id: 1, method: "tools/list" })
+  const call = (lease: typeof inactive) => rpc(server.url, tokenFor(lease), {
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "backstop_check", arguments: { phase: "pre-done" } },
+  })
+  try {
+    expect(defaultCatalog.instructions).toBeUndefined()
+    expect(activeCatalog.instructions).toContain("Check the review criteria.")
+    expect((await list(inactive)).body.result.tools.some((tool: any) => tool.name === "backstop_check")).toBe(false)
+    expect((await call(inactive)).body.error.code).toBe(-32602)
+    expect((await list(lease)).body.result.tools.find((tool: any) => tool.name === "backstop_check").inputSchema.required).toEqual(["phase"])
+    const result = (await call(lease)).body.result
+    expect(JSON.parse(result.content[0].text)).toEqual({ phase: "pre-done", sessionID: "ses_caller", action: "review" })
+    active = false
+    expect((await call(lease)).body.error.code).toBe(-32602)
+  } finally {
     await server.close()
   }
 })
@@ -638,7 +691,7 @@ test("asks questions through the local form API when a service is available", as
     log: () => {},
     localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
   })
-  const lease = server.issue("ses_caller")
+  const lease = await (await server.prepare("ses_caller")).open()
   const http = lease.servers[0]
   if (http.type !== "http") throw new Error("expected an HTTP MCP server")
   const token = http.headers.find((header) => header.name === "Authorization")?.value ?? ""
@@ -711,7 +764,7 @@ test("falls back to the builtin question tool when the form API is unavailable",
     log: (level, message) => logs.push(`${level}: ${message}`),
     localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
   })
-  const lease = server.issue("ses_caller")
+  const lease = await (await server.prepare("ses_caller")).open()
   const http = lease.servers[0]
   if (http.type !== "http") throw new Error("expected an HTTP MCP server")
   const token = http.headers.find((header) => header.name === "Authorization")?.value ?? ""

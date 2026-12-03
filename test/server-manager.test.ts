@@ -127,6 +127,48 @@ function manager(
   return { instance }
 }
 
+test("switching MCP scope opens a fresh ACP conversation with the right catalog", async () => {
+  let scoped = true
+  const { instance } = manager({
+    defaultCwd: await cwd(),
+    agentArgs: ["--echo-history"],
+    mcp: {
+      async prepare() {
+        const scope = scoped ? "review" : undefined
+        return {
+          scope,
+          instructions: scope ? "Check the review criteria." : undefined,
+          async open() {
+            return {
+              servers: [{ type: "stdio", name: scope ?? "default", command: "node", args: [], env: [] }],
+              release() {},
+            }
+          },
+        }
+      },
+    },
+  })
+  const turn = async (prompt: string) => {
+    const result = await instance.run({ server: "fake", key: "ses_scope", prompt })
+    return JSON.parse(result.text)
+  }
+  try {
+    const first = await turn("active workflow")
+    const second = await turn("keep working")
+    scoped = false
+    const third = await turn("different scope")
+    expect(second.prompts).toEqual([
+      "Check the review criteria.\n\n---\n\nactive workflow",
+      "Check the review criteria.\n\n---\n\nkeep working",
+    ])
+    expect(first.mcpServers).toEqual(["review"])
+    expect(third.mcpServers).toEqual(["default"])
+    expect(third.prompts).toEqual(["different scope"])
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("discovers models and reuses a pooled session", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir })
@@ -224,13 +266,14 @@ test("awaits the MCP provider and passes its servers to session/new", async () =
   let releases = 0
   const { instance } = manager({
     mcp: {
-      async servers(_sessionKey, agent) {
-        calls.push(agent.id)
-        await Promise.resolve()
+      async prepare(_sessionKey, agent) {
         return {
-          servers: [{ type: "http", name: "remote", url: "https://example.test/mcp", headers: [] }],
-          release: () => {
-            releases++
+          async open() {
+            calls.push(agent.id)
+            return {
+              servers: [{ type: "http", name: "remote", url: "https://example.test/mcp", headers: [] }],
+              release: () => { releases++ },
+            }
           },
         }
       },
@@ -258,14 +301,14 @@ test("re-resolves MCP servers when replaying into a fresh ACP session", async ()
   const { instance } = manager({
     agentArgs: ["--no-live-switch", "--echo-history"],
     mcp: {
-      async servers() {
-        calls++
+      async prepare() {
         return {
-          servers: [
-            { type: "http", name: `remote-${calls}`, url: "https://example.test/mcp", headers: [] },
-          ],
-          release: () => {
-            releases++
+          async open() {
+            calls++
+            return {
+              servers: [{ type: "http", name: `remote-${calls}`, url: "https://example.test/mcp", headers: [] }],
+              release: () => { releases++ },
+            }
           },
         }
       },

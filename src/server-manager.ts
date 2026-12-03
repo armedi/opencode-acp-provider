@@ -126,8 +126,14 @@ export interface McpLease {
 }
 
 export interface McpProvider {
-  /** `agent` is the server whose ACP session is being opened. */
-  servers: (sessionKey: string, agent: AcpServerConfig) => Promise<McpLease>
+  prepare: (sessionKey: string, agent: AcpServerConfig) => Promise<McpCatalog>
+}
+
+export interface McpCatalog {
+  /** Sessions can be reused only while their catalog scope stays the same. */
+  scope?: string
+  instructions?: string
+  open(): Promise<McpLease>
 }
 
 /**
@@ -169,6 +175,8 @@ interface PooledSession {
   client: AcpClient
   /** Undefined after a refused/uncertain config write; never assume it applied. */
   selection?: AcpSelection
+  /** Scope of the live MCP tool catalog and of the stored conversation. */
+  mcpScope?: string
   history: "fresh" | "retained"
   mcpServers?: AcpMcpServer[]
   cwd: string
@@ -410,6 +418,10 @@ export class AcpServerManager {
     return `${server}\u0000${key}\u0000${cwd}`
   }
 
+  private storeKey(poolKey: string, scope?: string) {
+    return scope === undefined ? poolKey : `${poolKey}\u0000${scope}`
+  }
+
   private async storedSession(poolKey: string) {
     if (!this.sessions) return undefined
     try {
@@ -562,11 +574,13 @@ export class AcpServerManager {
     pooled: PooledSession,
     selection: AcpSelection,
     poolKey: string,
+    catalog?: McpCatalog,
   ) {
     const previous = pooled.selection
-    if (previous && previous.model === selection.model && previous.effort === selection.effort) return
+    const sameScope = pooled.mcpScope === catalog?.scope
+    if (sameScope && previous && previous.model === selection.model && previous.effort === selection.effort) return
     pooled.selection = undefined
-    if (previous && (selection.model || previous.model === undefined)) {
+    if (sameScope && previous && (selection.model || previous.model === undefined)) {
       try {
         const modelChanged = previous.model !== selection.model
         if (modelChanged && selection.model) {
@@ -593,12 +607,14 @@ export class AcpServerManager {
       }
     }
 
-    // Some agents cannot change a live selection or reset to the provider default.
-    // Keep the conversation queue, but replay history into a new ACP session.
+    // A scope change needs a fresh catalog and history. Some agents also cannot
+    // change a live selection or reset to the provider default. Keep the queue
+    // and replay the visible OpenCode conversation into the new ACP session.
     // Issue a fresh MCP bridge lease for the replacement ACP session so it
     // starts with its own lease before the old session releases its token.
-    const lease = this.mcp
-      ? await this.mcp.servers(pooled.key, state.config).catch((error) => {
+    const lease = catalog
+      ? await catalog.open().catch((error) => {
+          if (!sameScope) throw error
           this.log("warn", `could not refresh MCP servers for ${state.config.id}: ${errorMessage(error)}`)
           return undefined
         })
@@ -645,6 +661,7 @@ export class AcpServerManager {
     pooled.sessionId = session.sessionId
     pooled.history = "fresh"
     pooled.selection = selection
+    pooled.mcpScope = catalog?.scope
     pooled.backgroundTools.clear()
     pooled.backgroundProcesses.clear()
     if (lease) {
@@ -652,7 +669,7 @@ export class AcpServerManager {
       pooled.mcpServers = lease.servers
       pooled.mcpRelease = lease.release
     }
-    await this.rememberSession(poolKey, session.sessionId)
+    await this.rememberSession(this.storeKey(poolKey, pooled.mcpScope), session.sessionId)
     await pooled.client.closeSession(oldSession, this).catch(() => {})
   }
 
@@ -873,7 +890,7 @@ export class AcpServerManager {
    */
   async run(input: {
     server: string
-    prompt: string | { fresh: string; reused: string }
+    prompt: string | { fresh: string; reused: string; system?: string }
     model?: string
     effort?: string
     key?: string
@@ -945,8 +962,8 @@ export class AcpServerManager {
       }
 
       const poolKey = this.poolKey(input.server, input.key, cwd)
-      const existing = this.pools.get(poolKey)
       if (input.continuation) {
+        const existing = this.pools.get(poolKey)
         const turn = existing && !existing.broken ? existing.pendingContinuations.get(input.continuation) : undefined
         if (!existing || existing.broken || !turn) {
           this.log("debug", `ignoring expired ACP continuation ${input.continuation} for key ${input.key.slice(0, 24)}`)
@@ -990,6 +1007,8 @@ export class AcpServerManager {
         return await run
       }
 
+      const catalog = await this.mcp?.prepare(input.key, state.config)
+      const existing = this.pools.get(poolKey)
       let negotiating = this.negotiating.get(poolKey)
       if (!existing && !negotiating) {
         const eviction = this.reserveCapacity()
@@ -1001,7 +1020,8 @@ export class AcpServerManager {
           const resolvedSessionKey = input.sessionKey ?? input.key!
           const sessionIdRef = { id: "" }
           const callbacks = this.sessionCallbacks(state, poolKey, resolvedSessionKey, sessionIdRef)
-          const lease = await this.mcp?.servers(input.key!, state.config)
+          const lease = await catalog?.open()
+          const storeKey = this.storeKey(poolKey, catalog?.scope)
           let session: { sessionId: string } | undefined
           let reused = false
           try {
@@ -1011,7 +1031,8 @@ export class AcpServerManager {
             // Migrate the previously variant-keyed store without losing an
             // existing conversation on the first run after upgrading.
             const legacyKey = `${input.server}\u0000${input.key}\u0000${model ?? ""}\u0000${cwd}\u0000${effort ?? ""}`
-            const stored = (await this.storedSession(poolKey)) ?? (await this.storedSession(legacyKey))
+            const stored = (await this.storedSession(storeKey)) ??
+              (catalog?.scope === undefined ? await this.storedSession(legacyKey) : undefined)
             if (stored) {
               const restored = await client
                 .restoreSession(stored, {
@@ -1028,7 +1049,7 @@ export class AcpServerManager {
                     "warn",
                     `could not restore ACP session ${stored} for key ${input.key!.slice(0, 24)}: ${errorMessage(error)}; starting a new one`,
                   )
-                  await this.forgetSession(poolKey)
+                  await this.forgetSession(storeKey)
                   return undefined
                 })
               if (this.disposed) {
@@ -1040,7 +1061,7 @@ export class AcpServerManager {
                 session = { sessionId: stored }
                 sessionIdRef.id = stored
                 reused = true
-                await this.rememberSession(poolKey, stored)
+                await this.rememberSession(storeKey, stored)
                 this.log(
                   "debug",
                   `restored ACP session ${stored} (${restored}) for key ${input.key!.slice(0, 24)}`,
@@ -1063,7 +1084,7 @@ export class AcpServerManager {
                 lease?.release()
                 throw new Error("ACP server manager is stopped")
               }
-              await this.rememberSession(poolKey, session.sessionId)
+              await this.rememberSession(storeKey, session.sessionId)
             }
             if (mode) await client.setMode(session.sessionId, mode).catch(() => {})
             // A restored session keeps its old model, so put the requested one back.
@@ -1089,6 +1110,7 @@ export class AcpServerManager {
             sessionId: session.sessionId,
             client,
             selection: { model, effort },
+            mcpScope: catalog?.scope,
             history: reused ? "retained" : "fresh",
             mcpServers: lease?.servers,
             cwd,
@@ -1135,13 +1157,16 @@ export class AcpServerManager {
         if (pooled.activeUnsolicited && !pooled.activeUnsolicited.attached) {
           pooled.activeUnsolicited.finish("end_turn")
         }
-        await this.select(state, pooled, { model, effort }, poolKey)
+        await this.select(state, pooled, { model, effort }, poolKey, catalog)
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
         if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
-        const prompt =
+        let prompt =
           typeof input.prompt === "string"
             ? input.prompt
             : pooled.history === "retained" ? input.prompt.reused : input.prompt.fresh
+        const instructions = catalog?.instructions
+        const system = typeof input.prompt === "string" ? undefined : input.prompt.system
+        if (instructions && !system?.includes(instructions)) prompt = `${instructions}\n\n---\n\n${prompt}`
         pooled.active += 1
         finishStarting()
         pooled.history = "retained"
@@ -1198,7 +1223,7 @@ export class AcpServerManager {
     const unknown = isUnknownSession(error)
     if (unknown || !pooled.client.alive || !pooled.client.hasSession(pooled.sessionId, this)) {
       void this.dropPool(poolKey, pooled)
-      if (unknown) void this.forgetSession(poolKey)
+      if (unknown) void this.forgetSession(this.storeKey(poolKey, pooled.mcpScope))
       return
     }
     pooled.failures += 1
@@ -1214,7 +1239,7 @@ export class AcpServerManager {
       void this.dropPool(poolKey, pooled)
       // A session that failed this many times in a row should not be restored
       // into the same state on the next turn.
-      void this.forgetSession(poolKey)
+      void this.forgetSession(this.storeKey(poolKey, pooled.mcpScope))
       return
     }
     // Ask the agent to end whatever it is still running so the queued or next

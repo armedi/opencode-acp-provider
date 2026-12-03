@@ -248,6 +248,21 @@ MCP transport defaults to stdio, which runs `mcp-bridge.mjs` with `node` from `P
 `mcpRuntime` for another runtime, or `mcpTransport: "http"` for an agent that accepts injected HTTP
 servers.
 
+### Backstop
+
+The MCP bridge automatically detects a compatible
+[`opencode-backstop`](https://github.com/armedi/opencode-backstop) plugin. It exposes `backstop_check`
+according to the same Backstop rules as a native OpenCode session; no ACP-specific Backstop setting
+is needed. For example, `"activeModels": ["acp-codex/*"]` selects Codex models; use the exact OpenCode
+`providerID/modelID` to select just one. A configured list restricts activation to matches, and
+`includeSubagents` controls whether matching child sessions are included.
+
+On matching turns, the ACP provider delivers the bundled `backstop` skill directly in the prompt
+without needing `includeSystem` or a Codex plugin. Backstop is excluded from the shared skill mirror
+so that nonmatching models never inherit the bundled workflow. The usual `mcp: false` and `skills`
+settings still apply. Codex calls `mcp__opencode__backstop_check`; credentials and decision settings
+stay in the OpenCode Backstop plugin.
+
 ## Skills
 
 OpenCode registers skills in its own registry, out of reach of the ACP agent. Rather than bridging

@@ -7,7 +7,8 @@ import type { Plugin } from "@opencode/plugin"
 import { Schema } from "effect"
 import packageJson from "../package.json" with { type: "json" }
 import type { AcpMcpServer } from "./acp-client.ts"
-import type { LogFn, McpLease } from "./server-manager.ts"
+import { backstopSession, type BackstopSession } from "./backstop.ts"
+import type { AcpServerConfig, LogFn, McpCatalog, McpLease } from "./server-manager.ts"
 import type { LocalService } from "./steering.ts"
 import { basicAuth, BodyTooLargeError, endFailedResponse, errorMessage, listenLocal, readBody, sleep } from "./util.ts"
 
@@ -31,6 +32,7 @@ const TOOL_ORDER = [
   "question",
   "subagent",
   "subagent_list",
+  "backstop_check",
   "models",
   "todowrite",
   "session_create",
@@ -46,6 +48,7 @@ const TOOL_ORDER = [
 
 export interface McpServerOptions {
   ctx: Ctx
+  skills?: boolean | string[]
   log?: LogFn
   /** Local OpenCode service that can create forms with a location. Resolved per question. */
   localService?: LocalServiceSource
@@ -57,7 +60,7 @@ export interface McpServerOptions {
 
 export interface McpServerHandle {
   url: string
-  issue: (sessionKey: string) => McpLease
+  prepare: (sessionKey: string, agent?: AcpServerConfig) => Promise<McpCatalog>
   close: () => Promise<void>
 }
 
@@ -80,6 +83,7 @@ interface JsonRpcRequest {
 
 interface TokenEntry {
   sessionKey: string
+  backstop: boolean
 }
 
 const objectSchema = (properties: Record<string, unknown>, required: string[] = []) => ({
@@ -150,6 +154,7 @@ export function bridgeCommand(
 
 export async function createMcpServer(options: McpServerOptions): Promise<McpServerHandle> {
   const { ctx, log = () => {} } = options
+  const resolveBackstop = backstopSession(ctx)
   const transport = options.transport ?? "stdio"
   const version = options.version ?? packageJson.version
   const tokens = new Map<string, TokenEntry>()
@@ -204,21 +209,29 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
     ]
   }
 
-  function issue(sessionKey: string): McpLease {
-    // A token lives exactly as long as its lease: the pooled ACP session keeps
-    // sending it until the session closes and releases it. Expiring it on idle
-    // time or a size cap would turn a quiet but live session's MCP calls into
-    // 401s, since the session never gets a new token.
-    if (tokens.size === TOKEN_WARN_THRESHOLD) {
-      log("warn", `${TOKEN_WARN_THRESHOLD} MCP tokens are live; ACP sessions may not be releasing them`)
-    }
-    const token = randomUUID()
-    tokens.set(token, { sessionKey })
+  async function prepare(sessionKey: string, agent?: AcpServerConfig): Promise<McpCatalog> {
+    const { active, skill } = await resolveBackstop(sessionKey)
+    const includeSkill = agent?.skills !== false && options.skills !== false &&
+      (!Array.isArray(options.skills) || options.skills.includes("backstop"))
     return {
-      servers: buildServers(token),
-      release: () => {
-        tokens.delete(token)
-      },
+      scope: active ? "backstop" : undefined,
+      instructions: skill && includeSkill ? `<skill_content name="backstop">\n${skill}\n</skill_content>` : undefined,
+      open,
+    }
+
+    async function open(): Promise<McpLease> {
+      // The token belongs to the lease until the agent session closes.
+      if (tokens.size === TOKEN_WARN_THRESHOLD) {
+        log("warn", `${TOKEN_WARN_THRESHOLD} MCP tokens are live; ACP sessions may not be releasing them`)
+      }
+      const token = randomUUID()
+      tokens.set(token, { sessionKey, backstop: active })
+      return {
+        servers: buildServers(token),
+        release: () => {
+          tokens.delete(token)
+        },
+      }
     }
   }
 
@@ -228,7 +241,7 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
     const token = header.slice(7).trim()
     const entry = tokens.get(token)
     if (!entry) return undefined
-    return { token, sessionKey: entry.sessionKey }
+    return { token, ...entry }
   }
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse) {
@@ -306,7 +319,7 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
           if (requestId !== undefined && requestId !== null) inFlight.get(`${scope}:${requestId}`)?.abort()
           continue
         }
-        await dispatch(message, auth.sessionKey, controller.signal).catch(() => undefined)
+        await dispatch(message, auth, controller.signal).catch(() => undefined)
         continue
       }
       const requestController = new AbortController()
@@ -314,7 +327,7 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
       inFlight.set(requestKey, requestController)
       try {
         responses.push(
-          await dispatch(message, auth.sessionKey, AbortSignal.any([controller.signal, requestController.signal])),
+          await dispatch(message, auth, AbortSignal.any([controller.signal, requestController.signal])),
         )
       } finally {
         inFlight.delete(requestKey)
@@ -331,10 +344,13 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
     res.end(JSON.stringify(Array.isArray(payload) ? responses : responses[0]))
   }
 
-  async function dispatch(message: JsonRpcRequest, sessionKey: string, signal: AbortSignal) {
+  async function dispatch(message: JsonRpcRequest, lease: TokenEntry, signal: AbortSignal) {
     const id = message.id ?? null
     const reply = (result: unknown) => ({ jsonrpc: "2.0", id, result })
     const fail = (code: number, text: string) => ({ jsonrpc: "2.0", id, error: { code, message: text } })
+    const toolsFor = () => buildTools(
+      ctx, lease.sessionKey, options.localService, log, lease.backstop ? resolveBackstop : undefined,
+    )
 
     if (message.method === "notifications/initialized" || message.method === "notifications/cancelled") return undefined
 
@@ -344,7 +360,7 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
           // Only claim the version we actually implement.
           const requested =
             typeof message.params?.protocolVersion === "string" ? message.params.protocolVersion : undefined
-          const instructions = await buildInstructions(ctx, sessionKey, options.localService, log).catch(() => undefined)
+          const instructions = await toolsFor().then(buildInstructions).catch(() => undefined)
           return reply({
             protocolVersion: requested === MCP_PROTOCOL_VERSION ? requested : MCP_PROTOCOL_VERSION,
             capabilities: { tools: { listChanged: false } },
@@ -355,7 +371,7 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
         case "ping":
           return reply({})
         case "tools/list": {
-          const tools = await buildTools(ctx, sessionKey, options.localService, log)
+          const tools = await toolsFor()
           if (!loggedTools) {
             loggedTools = true
             log("info", `OpenCode MCP tools exposed: ${tools.map((tool) => tool.name).join(", ")}`)
@@ -371,11 +387,11 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
         case "tools/call": {
           const name = String(message.params?.name ?? "")
           const args = message.params?.arguments ?? {}
-          const tools = await buildTools(ctx, sessionKey, options.localService, log)
+          const tools = await toolsFor()
           const tool = tools.find((candidate) => candidate.name === name)
           if (!tool) return fail(-32602, `Unknown tool: ${name}`)
           const startedAt = Date.now()
-          log("debug", `MCP tool ${name} started for ${sessionKey.slice(0, 12)}`)
+          log("debug", `MCP tool ${name} started for ${lease.sessionKey.slice(0, 12)}`)
           try {
             const result = await tool.call(args, signal)
             log("debug", `MCP tool ${name} finished in ${Date.now() - startedAt}ms`)
@@ -402,7 +418,7 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
 
   return {
     url,
-    issue,
+    prepare,
     async close() {
       tokens.clear()
       for (const controller of inFlight.values()) controller.abort()
@@ -515,14 +531,8 @@ async function askViaForm(
   }
 }
 
-async function buildInstructions(
-  ctx: Ctx,
-  sessionKey: string,
-  service?: LocalServiceSource,
-  log?: LogFn,
-) {
+function buildInstructions(tools: McpTool[]) {
   // Only the names are used here.
-  const tools = await buildTools(ctx, sessionKey, service, log)
   if (!tools.length) return undefined
   const names = new Set(tools.map((tool) => tool.name))
   // Tools the model is most likely to need come first; some clients append this
@@ -560,6 +570,7 @@ async function buildTools(
   sessionKey: string,
   localService?: LocalServiceSource,
   log?: LogFn,
+  backstopSession?: BackstopSession,
 ): Promise<McpTool[]> {
   const tools: McpTool[] = []
   const available = await ctx.tool.list().catch(() => [])
@@ -590,6 +601,17 @@ async function buildTools(
       progress: async () => {},
     }
     return tool.execute(args, context)
+  }
+
+  const backstop = available.find((tool) => tool.id === "backstop_check")
+  const backstopSchema = backstop && schemaRecord(nativeSchema(backstop.input))
+  if (backstop && backstopSchema && (await backstopSession?.(sessionKey))?.active) {
+    tools.push({
+      name: "backstop_check",
+      description: backstop.description,
+      inputSchema: backstopSchema,
+      call: async (args, signal) => toMcpResult(await invoke(backstop, args, signal)),
+    })
   }
 
   const models = find("models")

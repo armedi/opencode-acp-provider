@@ -419,6 +419,7 @@ test.each(backgroundScenarios)(
         model: { providerID: "acp-fake", modelID: "fake::fast" },
       }
       sdkHook!(sdkEvent)
+      expect(sdkEvent.sdk.languageModel("fake::slow").modelId).toBe("slow")
       const model = sdkEvent.sdk.languageModel()
 
       const readStream = async (stream: ReadableStream<any>) => {
