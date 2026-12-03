@@ -215,10 +215,10 @@ token per ACP session. Every tool is a 1:1 wrapper:
 | --- | --- |
 | `models` | OpenCode's `models` tool (search, variants, pagination) |
 | `subagent` | builtin `subagent` (native child session; async with native `<subagent>` wake) |
-| `subagent_list` | List available OpenCode subagents with IDs and descriptions on demand |
+| `subagent_list` | List available OpenCode subagents with IDs and descriptions on demand, plus a `next` hint pointing to `subagent` |
 | `question` | builtin `question` (native session form) |
 | `todowrite` | builtin `todowrite` (only with `experimental.todo`) |
-| `session_create` | `session.create`, then `session.prompt` when `prompt` is set (independent top-level session) |
+| `session_create` | `session.create`, then `session.prompt` when `prompt` is set (independent top-level session; rejects `mode: "subagent"` agents and points to `subagent`) |
 | `session_list` | `session.list` |
 | `session_get` | `session.get` (defaults to the calling session) |
 | `session_prompt` | `session.prompt` (`delivery: "steer"` joins a running turn; `"queue"` follows up) |

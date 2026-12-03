@@ -46,6 +46,11 @@ const TOOL_ORDER = [
   "worktree_remove",
 ]
 
+async function isSubagent(ctx: Ctx, id: string) {
+  const agents = await ctx.agent.list().then(({ data }) => data).catch(() => [])
+  return agents.some((agent) => agent.id === id && agent.mode === "subagent")
+}
+
 export interface McpServerOptions {
   ctx: Ctx
   skills?: boolean | string[]
@@ -680,7 +685,10 @@ async function buildTools(
             id,
             description,
           }))
-        return toMcpResult({ agents })
+        return toMcpResult({
+          agents,
+          next: "Delegate with `subagent` ({ agent, description, prompt }); it reports back when the child goes idle. If `subagent` is not in your tool list, search the `opencode` MCP namespace for `subagent`.",
+        })
       },
     })
   }
@@ -789,6 +797,13 @@ async function buildTools(
       call: async (args, signal) => {
         await assertPermission(ctx, sessionKey, "session", "*", "create", signal)
         const input = args ?? {}
+        const agent = nonEmpty(input.agent)
+        if (agent && (await isSubagent(ctx, agent))) {
+          // A subagent run as a top-level session loses its parent and never reports back.
+          throw new Error(
+            `\`${agent}\` is a subagent, so \`session_create\` cannot start it. Delegate with \`subagent\` ({ agent: "${agent}", description, prompt, model }); it reports back when the child goes idle. If \`subagent\` is not in your tool list, search the \`opencode\` MCP namespace for \`subagent\`.`,
+          )
+        }
         const caller = await ctx.session.get({ sessionID: sessionKey as any }).catch(() => undefined)
         const directory = nonEmpty(input.directory) ?? (caller as any)?.location?.directory ?? ctx.location.directory
         const model = nonEmpty(input.model)

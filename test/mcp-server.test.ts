@@ -164,12 +164,13 @@ test("advertises native descriptions unchanged and discovers visible subagents o
       method: "tools/call",
       params: { name: "subagent_list", arguments: {} },
     })
-    expect(listing.body.result.structuredContent).toEqual({
-      agents: [
-        { id: "general", description: "Handles general tasks" },
-        { id: "reviewer", description: "Reviews changes" },
-      ],
-    })
+    const { agents, next } = listing.body.result.structuredContent
+    expect(agents).toEqual([
+      { id: "general", description: "Handles general tasks" },
+      { id: "reviewer", description: "Reviews changes" },
+    ])
+    expect(next).toContain("Delegate with `subagent`")
+    expect(next).toContain("search the `opencode` MCP namespace for `subagent`")
   } finally {
     lease.release()
     await server.close()
@@ -323,6 +324,44 @@ test("creates an independent session in the caller's directory and sends its fir
       location: { directory: "/tmp/caller" },
     })
     expect(prompted).toEqual({ sessionID: "ses_new", text: "Update the docs" })
+  } finally {
+    lease.release()
+    await server.close()
+  }
+})
+
+test("refuses to start a subagent as a top-level session and points to subagent", async () => {
+  let created = false
+  const base = context()
+  const ctx = context({
+    agent: {
+      list: async () => ({
+        data: [
+          { id: "oracle", mode: "subagent" },
+          { id: "general", mode: "all" },
+        ],
+      }),
+    },
+    session: { ...base.session, create: async () => ((created = true), { id: "ses_new" }) },
+    permission: { assert: async () => {} },
+  })
+  const { server, lease, token } = await start(ctx)
+  const create = (agent: string) =>
+    rpc(server.url, token, {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "session_create", arguments: { agent, model: "claude-agent/opus#high", prompt: "Plan this" } },
+    })
+  try {
+    const rejected = (await create("oracle")).body.result
+    expect(rejected.isError).toBe(true)
+    expect(rejected.content[0].text).toContain("Delegate with `subagent` ({ agent: \"oracle\"")
+    expect(created).toBe(false)
+
+    const allowed = (await create("general")).body.result
+    expect(allowed.isError).toBeUndefined()
+    expect(created).toBe(true)
   } finally {
     lease.release()
     await server.close()
