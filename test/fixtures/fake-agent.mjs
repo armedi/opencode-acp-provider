@@ -277,8 +277,14 @@ function handle(message) {
       if (argument("--reject-mode") && message.params?.modeId === argument("--reject-mode")) {
         return send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: `mode ${message.params.modeId} rejected` } })
       }
+      if (argument("--delay-set-mode") && message.params?.modeId === argument("--delay-set-mode")) {
+        return setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: {} }), Number(argument("--set-mode-delay") ?? 150))
+      }
       return send({ jsonrpc: "2.0", id: message.id, result: {} })
     case "session/close":
+      if (argument("--delay-close")) {
+        return setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: {} }), Number(argument("--delay-close")))
+      }
       return send({ jsonrpc: "2.0", id: message.id, result: {} })
     case "session/prompt": {
       const sessionId = message.params?.sessionId
