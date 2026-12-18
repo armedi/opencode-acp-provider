@@ -365,6 +365,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | `promptTimeoutMs` | How long one ACP turn may run, and how long a session stays busy waiting for a command the agent left running in the background. Defaults to `1800000` (30 minutes); `0` disables the cap. |
 | `toolCallDisplay` | `inline` (default) shows finished ACP tool calls as transcript lines on the fallback chat-completions route when OpenCode cannot render native tool cards; `off` hides them. |
 | `mcp` | Expose OpenCode tools to ACP agents through the MCP bridge. Defaults to `true`. |
+| `reportUsage` | Report each turn's context usage to OpenCode. Defaults to `false`. When the agent sends `usage_update`, its last context occupancy is reported as prompt tokens with zero completion tokens so OpenCode's context meter matches ACP occupancy without turn-wide output or cache totals inflating it; otherwise the `session/prompt` result's counts are used. ACP models have no prices, so no cost is shown. |
 | `commands` | Register the agents' own slash commands as namespaced OpenCode commands. Defaults to `true`. See [Commands](#commands). |
 | `skills` | Mirror OpenCode's skills into the agents' native skill discovery. Defaults to `true`; `false` disables it, and an array such as `["opencode"]` is an allowlist. |
 | `mcpTransport` | `stdio` (default) or `http`. Use `http` only for an agent that accepts injected HTTP MCP servers. |
@@ -391,5 +392,5 @@ handles its own credentials and tool loading (such as Antigravity's native lazy 
   120s.
 - ACP models advertise an unknown context window, so OpenCode never auto-compacts them; each agent
   compacts its own reused session. A manual `/compact` never runs OpenCode's summary turn.
-- No token usage is reported and models register with an empty cost list, so OpenCode shows no
-  pricing or spend for them.
+- Token usage is reported only with `reportUsage`, and models register with an empty cost list, so OpenCode
+  shows no pricing or spend for them.

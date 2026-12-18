@@ -82,7 +82,7 @@ test("replays buffered updates when attached after an already-settled fast conti
 
   const seen: string[] = []
   const result = await turn.attach((update) => seen.push(update.sessionUpdate))
-  expect(result).toEqual({ stopReason: "end_turn", text: "part 1 part 2" })
+  expect(result).toEqual({ stopReason: "end_turn", text: "part 1 part 2", usage: { contextUsed: 200, contextSize: 1000 } })
   expect(seen).toEqual(["agent_message_chunk", "agent_message_chunk", "usage_update"])
 })
 
@@ -117,7 +117,7 @@ test("does not settle prematurely after thought-only usage_update before a follo
   turn.push({ sessionUpdate: "usage_update", used: 120, size: 1000 })
 
   const result = await attached
-  expect(result).toEqual({ stopReason: "end_turn", text: "all done" })
+  expect(result).toEqual({ stopReason: "end_turn", text: "all done", usage: { contextUsed: 120, contextSize: 1000 } })
   expect(live).toContain("tool_call")
   expect(live).toContain("agent_message_chunk")
 })
@@ -142,7 +142,7 @@ test("pauses idle timers while a permission prompt is pending and settles once i
   turn.push({ sessionUpdate: "usage_update", used: 10, size: 100 })
 
   const result = await attached
-  expect(result).toEqual({ stopReason: "end_turn", text: "ok" })
+  expect(result).toEqual({ stopReason: "end_turn", text: "ok", usage: { contextUsed: 10, contextSize: 100 } })
 })
 
 test("cancels cleanly when the attached AbortSignal fires", async () => {

@@ -193,6 +193,31 @@ function unknownUsage() {
   }
 }
 
+/** The shim's chat-completions `usage` as AI SDK v3 usage. */
+export function usageOf(usage: any) {
+  const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined)
+  const input = count(usage?.prompt_tokens)
+  const output = count(usage?.completion_tokens)
+  const rawCacheRead = count(usage?.prompt_tokens_details?.cached_tokens)
+  const rawReasoning = count(usage?.completion_tokens_details?.reasoning_tokens)
+  // Drop inconsistent breakdowns so noCache + cacheRead never exceeds prompt_tokens.
+  const cacheRead = input !== undefined && rawCacheRead !== undefined && rawCacheRead <= input ? rawCacheRead : undefined
+  const reasoning = output !== undefined && rawReasoning !== undefined && rawReasoning <= output ? rawReasoning : undefined
+  return {
+    inputTokens: {
+      total: input,
+      noCache: input !== undefined && cacheRead !== undefined ? input - cacheRead : input,
+      cacheRead,
+      cacheWrite: undefined,
+    },
+    outputTokens: {
+      total: output,
+      text: output !== undefined && reasoning !== undefined ? output - reasoning : output,
+      reasoning,
+    },
+  }
+}
+
 interface ToolProgress {
   name: string
   started: boolean
@@ -213,7 +238,7 @@ function translate(body: ReadableStream<Uint8Array>, log?: LogFn) {
   let textSeq = 0
   let reasoningSeq = 0
   let reason = "stop"
-  const usage = unknownUsage()
+  let usage: ReturnType<typeof usageOf> = unknownUsage()
   const tools = new Map<string, ToolProgress>()
   const reader = body.getReader()
   const decoder = new TextDecoder()
@@ -343,6 +368,7 @@ function translate(body: ReadableStream<Uint8Array>, log?: LogFn) {
           if (frame?.error) {
             throw new Error(typeof frame.error.message === "string" ? frame.error.message : "ACP shim stream failed")
           }
+          if (frame?.usage) usage = usageOf(frame.usage)
           const choice = frame?.choices?.[0]
           if (choice?.delta) handleDelta(choice.delta)
           if (typeof choice?.finish_reason === "string" && choice.finish_reason) reason = choice.finish_reason

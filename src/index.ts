@@ -67,6 +67,12 @@ interface AcpPluginOptions {
   promptTimeoutMs?: number
   /** Show ACP tool calls as inline transcript lines when the server cannot render native tool cards. Defaults to "inline"; "off" hides them. */
   toolCallDisplay?: "off" | "inline"
+  /**
+   * Report each turn's tokens to OpenCode: the agent's context occupancy (last `usage_update`) as input tokens and
+   * the turn's output, reasoning and cache tokens. Defaults to false. The input figure is the context size, so
+   * OpenCode's context meter is right but summed spend over-counts; ACP models have no prices, so no cost is shown.
+   */
+  reportUsage?: boolean
   /** Expose OpenCode tools to ACP agents through an MCP bridge. Defaults to true. */
   mcp?: boolean
   /** Expose the agents' own slash commands as namespaced OpenCode commands. Defaults to true. */
@@ -501,6 +507,7 @@ export default Plugin.define({
         token: shimToken,
         includeSystem: options.includeSystem === true,
         toolCallDisplay: options.toolCallDisplay,
+        reportUsage: options.reportUsage === true,
         historyTurns: options.historyTurns,
         historyChars: options.historyChars,
         maxBodyBytes: options.maxBodyBytes,
