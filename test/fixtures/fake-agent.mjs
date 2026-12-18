@@ -175,30 +175,38 @@ function handle(message) {
           availableCommands,
         })
       }
-      // `--commands-first` advertises before the response, so the client sees a
-      // session id through a notification before `session/new` returns it.
-      if (process.argv.includes("--commands-first")) advertiseCommands()
-      send({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: {
-          sessionId,
-          configOptions: process.argv.includes("--no-model-selector") ? [] : optionsFor(sessionId),
-          ...(process.argv.includes("--modes")
-            ? {
-                modes: {
-                  currentModeId: "default",
-                  availableModes: [
-                    { id: "default", name: "Default", description: "Ask before edits" },
-                    { id: "acceptEdits", name: "Accept Edits" },
-                    { id: "plan", name: "Plan Mode" },
-                  ],
-                },
-              }
-            : {}),
-        },
-      })
-      if (!process.argv.includes("--commands-first")) advertiseCommands()
+      const reply = () => {
+        // `--commands-first` advertises before the response, so the client sees a
+        // session id through a notification before `session/new` returns it.
+        if (process.argv.includes("--commands-first")) advertiseCommands()
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            sessionId,
+            configOptions: process.argv.includes("--no-model-selector") ? [] : optionsFor(sessionId),
+            ...(process.argv.includes("--modes")
+              ? {
+                  modes: {
+                    currentModeId: "default",
+                    availableModes: [
+                      { id: "default", name: "Default", description: "Ask before edits" },
+                      { id: "acceptEdits", name: "Accept Edits" },
+                      { id: "plan", name: "Plan Mode" },
+                    ],
+                  },
+                }
+              : {}),
+          },
+        })
+        if (!process.argv.includes("--commands-first")) advertiseCommands()
+      }
+      const newSessionDelay = Number(argument("--delay-new-session") ?? 0)
+      if (newSessionDelay > 0 && sessionId !== "sess-1") {
+        setTimeout(reply, newSessionDelay)
+      } else {
+        reply()
+      }
       return
     }
     case "session/resume":
