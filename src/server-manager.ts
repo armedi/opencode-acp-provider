@@ -1320,8 +1320,10 @@ export class AcpServerManager {
   async loadSessionModes(server: string, key: string): Promise<AcpSessionModes | undefined> {
     const k = modeKey(server, key)
     // An open session reports its own mode, and without a store there is nothing to read.
+    // A read does not wait behind a session that is still opening; `loadModeOverride` never replaces a
+    // choice made meanwhile.
     if (this.sessions && !this.modeOverridesLoaded.has(k) && !this.pooledFor(server, key).length) {
-      await this.runControl(k, () => this.loadModeOverride(k))
+      await this.loadModeOverride(k)
     }
     return this.sessionModes(server, key)
   }
@@ -1363,7 +1365,10 @@ export class AcpServerManager {
   }
 
   /** The conversation's explicit mode choice, read from the session store after a restart. */
-  /** Call inside the conversation's control queue. */
+  /**
+   * Safe outside the control queue: it only fills a conversation with no choice yet, and `setModeOverride`
+   * marks the conversation loaded before it writes.
+   */
   private async loadModeOverride(k: string) {
     if (this.modeOverridesLoaded.has(k) || !this.sessions) return this.modeOverrides.get(k)
     try {
