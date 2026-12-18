@@ -1352,8 +1352,9 @@ test("rejects a queued mode switch when the session fails to open before session
     const turn = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
     await wait(20)
     const mode = instance.setSessionMode("fake", "chat", "plan")
-    await expect(turn).rejects.toThrow("lease failed")
-    await expect(mode).rejects.toThrow("lease failed")
+    const [turnResult, modeResult] = await Promise.allSettled([turn, mode])
+    expect(turnResult.status === "rejected" && String(turnResult.reason)).toContain("lease failed")
+    expect(modeResult.status === "rejected" && String(modeResult.reason)).toContain("lease failed")
   } finally {
     await instance.stop()
   }
