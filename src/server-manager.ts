@@ -1281,7 +1281,8 @@ export class AcpServerManager {
 
   private recordModes(state: AcpServerState, client: AcpClient, sessionId: string) {
     const modes = clientModes(client, sessionId)
-    if (!modes) return
+    // A session that only reported its current mode says nothing about the catalog.
+    if (!modes?.availableModes.length) return
     const changed = state.modes?.availableModes.map((mode) => mode.id).join() !== modes.availableModes.map((mode) => mode.id).join()
     state.modes = { availableModes: modes.availableModes }
     // The mode command is listed only for agents with modes.
@@ -1298,11 +1299,15 @@ export class AcpServerManager {
    * another session plus the mode this conversation will start in.
    */
   sessionModes(server: string, key: string): AcpSessionModes | undefined {
+    const state = this.get(server)
     for (const pooled of this.pooledFor(server, key)) {
       const modes = clientModes(pooled.client, pooled.sessionId)
-      if (modes) return modes
+      if (modes?.availableModes.length) return modes
+      // A resumed session can report its current mode without the catalog; the server's catalog fills in.
+      if (modes?.currentModeId && state?.modes) {
+        return { currentModeId: modes.currentModeId, availableModes: [...state.modes.availableModes] }
+      }
     }
-    const state = this.get(server)
     if (!state?.modes) return undefined
     const current = this.modeOverrides.get(modeKey(server, key)) ?? state.config.mode
     return { ...(current ? { currentModeId: current } : {}), availableModes: [...state.modes.availableModes] }
@@ -1917,9 +1922,12 @@ async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefi
   }
 }
 
-/** The agent answered the request with an error, as opposed to a timeout, cancel, or exit. */
+/**
+ * The agent answered the request with an error, as opposed to a timeout, cancel, or exit. An unknown-session
+ * code counts too: only agents send it, and an `AcpClient` from an older plugin build marks nothing.
+ */
 function agentRefused(error: unknown): error is AcpError {
-  return isAcpError(error) && error.fromAgent === true
+  return isAcpError(error) && (error.fromAgent === true || error.code === ACP_UNKNOWN_SESSION)
 }
 
 /** Whether two advertised command lists are the same, so a rebuild can be skipped. */
