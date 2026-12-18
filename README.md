@@ -371,9 +371,10 @@ handles its own credentials and tool loading (such as Antigravity's native lazy 
 
 Images and PDFs attached to a turn reach the agent. Each ACP model advertises `image` and `pdf` input, and the
 current turn's attachments go out as the content blocks the agent reports in its `promptCapabilities`: `image`
-blocks for images and `audio` blocks for audio. PDFs and any other attachments the agent does not take inline are
-saved to an owner-only temporary directory (`opencode-acp-attachments-*`, `0700` directory and `0600` files) and
-referenced in the prompt by path, which agents with file tools can open. Earlier turns replay as text, with an
+blocks for images, `audio` blocks for audio, and `resource` blocks (base64 `blob`) for PDFs on adapters known to
+parse them as native documents (`claude-agent-acp` 0.99+). Anything else is saved to an owner-only temporary
+directory (`opencode-acp-attachments-*`, `0700` directory and `0600` files, cleaned up on exit) and referenced in
+the prompt by path, which agents with file tools can open. Earlier turns replay as text, with an
 `[attachment: ...]` marker where a file was attached.
 
 ## Limits

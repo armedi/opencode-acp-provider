@@ -300,6 +300,13 @@ export class AcpClient {
     return typeof name === "string" ? name : undefined
   }
 
+  /** The `agentInfo.version` the agent reported at `initialize`. */
+  get agentVersion(): string | undefined {
+    const info = this.handshake?.agentInfo
+    const version = info && typeof info === "object" ? (info as { version?: unknown }).version : undefined
+    return typeof version === "string" ? version : undefined
+  }
+
   /** Content the agent accepts in a prompt besides text, as it reported at `initialize`. */
   get promptCapabilities(): { image?: boolean; audio?: boolean; embeddedContext?: boolean } {
     return this.handshake?.agentCapabilities?.promptCapabilities ?? {}

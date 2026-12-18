@@ -147,7 +147,7 @@ function handle(message) {
         id: message.id,
         result: {
           protocolVersion: 1,
-          agentInfo: { name: argument("--agent-name") ?? "fake-agent", version: "1.0.0" },
+          agentInfo: { name: argument("--agent-name") ?? "fake-agent", version: argument("--agent-version") ?? "1.0.0" },
           agentCapabilities: {
             sessionCapabilities: { close: true, ...(canRestore ? { resume: {} } : {}) },
             ...(canRestore ? { loadSession: true } : {}),

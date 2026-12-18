@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto"
+import { rmSync } from "node:fs"
 import { lstat, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -18,6 +19,31 @@ export interface PromptCapabilities {
   image?: boolean
   audio?: boolean
   embeddedContext?: boolean
+  /** True only for adapters known to consume embedded PDF blobs as native documents. */
+  embeddedPdf?: boolean
+}
+
+const CLAUDE_AGENT = "@agentclientprotocol/claude-agent-acp"
+
+function atLeastVersion(version: string | undefined, major: number, minor: number): boolean {
+  if (!version) return false
+  const match = /^v?(\d+)\.(\d+)/.exec(version.trim())
+  if (!match) return false
+  const vMajor = Number(match[1])
+  const vMinor = Number(match[2])
+  return vMajor > major || (vMajor === major && vMinor >= minor)
+}
+
+/**
+ * `embeddedContext` alone does not guarantee binary blobs are parsed as documents (e.g. codex-acp
+ * inlines them as base64 text), while `claude-agent-acp` >= 0.99.0 converts PDF blobs to native documents.
+ */
+export function supportsEmbeddedPdf(
+  capabilities: PromptCapabilities,
+  agentName?: string,
+  agentVersion?: string,
+): boolean {
+  return Boolean(capabilities.embeddedContext && agentName === CLAUDE_AGENT && atLeastVersion(agentVersion, 0, 99))
 }
 
 type Part = Record<string, unknown>
@@ -115,9 +141,42 @@ export function parseAttachments(value: unknown): AcpAttachment[] | undefined {
   )
 }
 
-const ownedFiles = new Set<string>()
-const pendingSpills = new Map<string, Promise<string>>()
-let defaultDir: Promise<string> | undefined
+const ATTACHMENT_STORE_SYMBOL = Symbol.for("opencode-acp-provider.attachments.v1")
+
+interface AttachmentStore {
+  defaultDir?: Promise<string>
+  cleanupPaths: Set<string>
+  exitHookRegistered: boolean
+  ownedFiles: Set<string>
+  pendingSpills: Map<string, Promise<string>>
+}
+
+function store(): AttachmentStore {
+  const host = globalThis as Record<symbol, AttachmentStore | undefined>
+  return (host[ATTACHMENT_STORE_SYMBOL] ??= {
+    cleanupPaths: new Set(),
+    exitHookRegistered: false,
+    ownedFiles: new Set(),
+    pendingSpills: new Map(),
+  })
+}
+
+function registerCleanup(dir: string) {
+  const s = store()
+  s.cleanupPaths.add(dir)
+  if (s.exitHookRegistered) return
+  s.exitHookRegistered = true
+  process.once("exit", () => {
+    for (const path of s.cleanupPaths) {
+      try {
+        rmSync(path, { recursive: true, force: true })
+      } catch {
+        // Best-effort cleanup on shutdown.
+      }
+    }
+    s.cleanupPaths.clear()
+  })
+}
 
 async function isOwnPrivatePath(path: string, kind: "dir" | "file"): Promise<boolean> {
   const info = await lstat(path).catch(() => undefined)
@@ -129,17 +188,23 @@ async function isOwnPrivatePath(path: string, kind: "dir" | "file"): Promise<boo
 }
 
 export async function defaultAttachmentDir(): Promise<string> {
-  const prev = defaultDir
+  const s = store()
+  const prev = s.defaultDir
   if (prev) {
     const existing = await prev.catch(() => undefined)
     if (existing && (await isOwnPrivatePath(existing, "dir"))) return existing
-    if (defaultDir === prev) defaultDir = undefined
+    if (s.defaultDir === prev) s.defaultDir = undefined
   }
-  defaultDir ??= mkdtemp(join(tmpdir(), "opencode-acp-attachments-")).catch((error) => {
-    defaultDir = undefined
-    throw error
-  })
-  return defaultDir
+  s.defaultDir ??= mkdtemp(join(tmpdir(), "opencode-acp-attachments-"))
+    .then((created) => {
+      registerCleanup(created)
+      return created
+    })
+    .catch((error) => {
+      s.defaultDir = undefined
+      throw error
+    })
+  return s.defaultDir
 }
 
 function extensionOf(attachment: AcpAttachment): string {
@@ -154,32 +219,33 @@ function extensionOf(attachment: AcpAttachment): string {
  * attached again maps to the same path, while pre-existing files not created by this store are never reused.
  */
 async function spill(attachment: AcpAttachment, dir?: string): Promise<string> {
+  const s = store()
   const bytes = Buffer.from(attachment.data, "base64")
   const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16)
   const extension = extensionOf(attachment)
   const targetDir = dir === undefined ? await defaultAttachmentDir() : (await mkdir(dir, { recursive: true, mode: 0o700 }), dir)
   const path = join(targetDir, `${hash}.${extension}`)
-  const inFlight = pendingSpills.get(path)
+  const inFlight = s.pendingSpills.get(path)
   if (inFlight) return inFlight
   const write = (async () => {
     try {
       await writeFile(path, bytes, { flag: "wx", mode: 0o600 })
-      ownedFiles.add(path)
+      s.ownedFiles.add(path)
       return path
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      if (ownedFiles.has(path) && (await isOwnPrivatePath(path, "file"))) return path
+      if (s.ownedFiles.has(path) && (await isOwnPrivatePath(path, "file"))) return path
       const unique = join(targetDir, `${hash}-${randomBytes(6).toString("hex")}.${extension}`)
       await writeFile(unique, bytes, { flag: "wx", mode: 0o600 })
-      ownedFiles.add(unique)
+      s.ownedFiles.add(unique)
       return unique
     }
   })()
-  pendingSpills.set(path, write)
+  s.pendingSpills.set(path, write)
   try {
     return await write
   } finally {
-    if (pendingSpills.get(path) === write) pendingSpills.delete(path)
+    if (s.pendingSpills.get(path) === write) s.pendingSpills.delete(path)
   }
 }
 
@@ -202,9 +268,10 @@ export async function promptBlocks(
       blocks.push({ type: "image", data, mimeType: mediaType })
     } else if (mediaType.startsWith("audio/") && capabilities.audio) {
       blocks.push({ type: "audio", data, mimeType: mediaType })
+    } else if (mediaType === "application/pdf" && capabilities.embeddedContext && capabilities.embeddedPdf) {
+      const name = attachment.name ?? `attachment-${blocks.length + 1}.pdf`
+      blocks.push({ type: "resource", resource: { uri: `attachment:///${encodeURIComponent(name)}`, mimeType: mediaType, blob: data } })
     } else {
-      // `embeddedContext` does not guarantee binary blobs are parsed as documents (e.g. codex-acp inlines them as
-      // base64 text), so PDFs and other binary files always use the private file fallback.
       references.push(`[Attached file (${mediaType}): ${await spill(attachment, dir)}]`)
     }
   }

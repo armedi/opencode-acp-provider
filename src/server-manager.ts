@@ -16,13 +16,19 @@ import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
 import { runSetup } from "./setup.ts"
-import { promptBlocks, type AcpAttachment, type PromptCapabilities } from "./attachments.ts"
+import { promptBlocks, supportsEmbeddedPdf, type AcpAttachment, type PromptCapabilities } from "./attachments.ts"
 
 /**
  * A plugin reload keeps the agent processes, and their clients, of the previous plugin build. One from before
  * capability tracking has no `promptCapabilities`; treat it as text-only.
  */
-const promptCapabilities = (client: AcpClient): PromptCapabilities => client.promptCapabilities ?? {}
+const promptCapabilities = (client: AcpClient): PromptCapabilities => {
+  const raw = client.promptCapabilities ?? {}
+  return {
+    ...raw,
+    embeddedPdf: supportsEmbeddedPdf(raw, client.agentName, client.agentVersion),
+  }
+}
 import {
   isUnsolicitedActivity,
   unsolicitedSummary,

@@ -3,7 +3,14 @@ import { createHash } from "node:crypto"
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { attachmentOf, currentTurnAttachments, defaultAttachmentDir, parseAttachments, promptBlocks } from "../src/attachments.ts"
+import {
+  attachmentOf,
+  currentTurnAttachments,
+  defaultAttachmentDir,
+  parseAttachments,
+  promptBlocks,
+  supportsEmbeddedPdf,
+} from "../src/attachments.ts"
 import { buildPrompts, historyLimits, textOf } from "../src/prompt.ts"
 import { createShim } from "../src/shim.ts"
 import type { AcpServerManager } from "../src/server-manager.ts"
@@ -50,21 +57,38 @@ test("parses the acp_attachments body field and drops malformed entries", () => 
     .toEqual([{ mediaType: "image/png", data: "eA==" }])
 })
 
-test("sends images and audio inline when supported, and spills PDFs even with embeddedContext", async () => {
+test("detects adapters that support native embedded PDF documents", () => {
+  expect(supportsEmbeddedPdf({ embeddedContext: true }, "@agentclientprotocol/claude-agent-acp", "0.99.0")).toBe(true)
+  expect(supportsEmbeddedPdf({ embeddedContext: true }, "@agentclientprotocol/claude-agent-acp", "1.2.0")).toBe(true)
+  expect(supportsEmbeddedPdf({ embeddedContext: true }, "@agentclientprotocol/claude-agent-acp", "0.98.5")).toBe(false)
+  expect(supportsEmbeddedPdf({ embeddedContext: false }, "@agentclientprotocol/claude-agent-acp", "0.99.0")).toBe(false)
+  expect(supportsEmbeddedPdf({ embeddedContext: true }, "@agentclientprotocol/codex-acp", "2.16.1")).toBe(false)
+  expect(supportsEmbeddedPdf({ embeddedContext: true }, "fake-agent", "1.0.0")).toBe(false)
+})
+
+test("sends PDFs as resource blobs only when embeddedPdf is enabled, and spills other binaries", async () => {
   const dir = await mkdtemp(join(tmpdir(), "acp-attachments-"))
   try {
-    const blocks = await promptBlocks("look", [
+    const inlineBlocks = await promptBlocks("look", [
       { mediaType: "image/png", data: PNG_BASE64 },
       { mediaType: "audio/wav", data: PNG_BASE64 },
       { mediaType: "application/pdf", data: PNG_BASE64, name: "spec sheet.pdf" },
-    ], { image: true, audio: true, embeddedContext: true }, dir)
-    if (typeof blocks === "string") throw new Error("expected content blocks")
-    expect(blocks.slice(1)).toEqual([
+      { mediaType: "application/zip", data: PNG_BASE64, name: "archive.zip" },
+    ], { image: true, audio: true, embeddedContext: true, embeddedPdf: true }, dir)
+    if (typeof inlineBlocks === "string") throw new Error("expected content blocks")
+    expect(inlineBlocks.slice(1)).toEqual([
       { type: "image", data: PNG_BASE64, mimeType: "image/png" },
       { type: "audio", data: PNG_BASE64, mimeType: "audio/wav" },
+      { type: "resource", resource: { uri: "attachment:///spec%20sheet.pdf", mimeType: "application/pdf", blob: PNG_BASE64 } },
     ])
-    const text = (blocks[0] as { text: string }).text
-    const match = /^look\n\n\[Attached file \(application\/pdf\): (.+\.pdf)\]$/.exec(text)
+    expect((inlineBlocks[0] as { text: string }).text).toMatch(/^look\n\n\[Attached file \(application\/zip\): .+\.zip\]$/)
+
+    const spilledBlocks = await promptBlocks("look", [
+      { mediaType: "application/pdf", data: PNG_BASE64, name: "spec sheet.pdf" },
+    ], { image: true, audio: true, embeddedContext: true }, dir)
+    if (typeof spilledBlocks === "string") throw new Error("expected content blocks")
+    expect(spilledBlocks).toHaveLength(1)
+    const match = /^look\n\n\[Attached file \(application\/pdf\): (.+\.pdf)\]$/.exec((spilledBlocks[0] as { text: string }).text)
     expect(match).not.toBeNull()
     expect(await readFile(match![1]!)).toEqual(PNG)
   } finally {

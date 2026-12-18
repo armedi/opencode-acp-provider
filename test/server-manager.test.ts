@@ -1197,9 +1197,12 @@ test("sends attachments as content blocks the agent advertises, and a path for t
   }
 })
 
-test("spills PDFs to a private file even when the agent advertises embeddedContext", async () => {
+test("spills PDFs to a private file for Codex even when it advertises embeddedContext", async () => {
   const dir = await cwd()
-  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--echo-blocks", "--prompt-capabilities", "image,embeddedContext"] })
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--echo-blocks", "--agent-name", "@agentclientprotocol/codex-acp", "--prompt-capabilities", "image,embeddedContext"],
+  })
   try {
     await instance.initialize()
     const turn = await instance.run({
@@ -1212,6 +1215,38 @@ test("spills PDFs to a private file even when the agent advertises embeddedConte
     const blocks = JSON.parse(turn.text) as Array<{ type: string; text?: string }>
     expect(blocks.map((block) => block.type)).toEqual(["text"])
     expect(blocks[0]?.text).toMatch(/^read\n\n\[Attached file \(application\/pdf\): .+\.pdf\]$/)
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("sends PDFs inline as resource blocks to claude-agent-acp 0.99+", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: [
+      "--echo-blocks",
+      "--agent-name",
+      "@agentclientprotocol/claude-agent-acp",
+      "--agent-version",
+      "0.99.0",
+      "--prompt-capabilities",
+      "image,embeddedContext",
+    ],
+  })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({
+      server: "fake",
+      prompt: "read",
+      attachments: [{ mediaType: "application/pdf", data: "JVBERi0=", name: "spec.pdf" }],
+      key: "chat",
+      sessionKey: "chat",
+    })
+    expect(JSON.parse(turn.text)).toEqual([
+      { type: "text", text: "read" },
+      { type: "resource", mimeType: "application/pdf" },
+    ])
   } finally {
     await instance.stop()
   }
