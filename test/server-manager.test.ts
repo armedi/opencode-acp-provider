@@ -1312,6 +1312,53 @@ test("surfaces failure when applying a deferred mode choice before prompting, an
   }
 })
 
+test("keeps a deferred mode choice when the agent exits while applying it", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--exit-on-mode-once", join(dir, "exited")],
+  })
+  try {
+    await instance.initialize()
+    await instance.setSessionMode("fake", "chat", "plan")
+    await expect(instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })).rejects.toThrow()
+
+    const retry = await instance.run({ server: "fake", prompt: "retry", key: "chat", sessionKey: "chat" })
+    expect(retry.text).toBe("got:retry")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("rejects a queued mode switch when the session fails to open before session/new", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes"],
+    mcp: {
+      async prepare() {
+        return {
+          async open() {
+            await wait(80)
+            throw new Error("lease failed")
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    const turn = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(20)
+    const mode = instance.setSessionMode("fake", "chat", "plan")
+    await expect(turn).rejects.toThrow("lease failed")
+    await expect(mode).rejects.toThrow("lease failed")
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("rejects setSessionMode when the agent has not reported any session modes", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir })

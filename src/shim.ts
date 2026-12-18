@@ -71,6 +71,14 @@ export function openAiUsage(usage: AcpTurnUsage | undefined) {
     usage.cachedReadTokens !== undefined && prompt !== undefined && usage.cachedReadTokens <= prompt
       ? usage.cachedReadTokens
       : undefined
+  const cacheWrite =
+    usage.cachedWriteTokens !== undefined && prompt !== undefined && (cached ?? 0) + usage.cachedWriteTokens <= prompt
+      ? usage.cachedWriteTokens
+      : undefined
+  const promptDetails = {
+    ...(cached !== undefined ? { cached_tokens: cached } : {}),
+    ...(cacheWrite !== undefined ? { cache_write_tokens: cacheWrite } : {}),
+  }
   const reasoning =
     usage.thoughtTokens !== undefined && completion !== undefined && usage.thoughtTokens <= completion
       ? usage.thoughtTokens
@@ -79,7 +87,7 @@ export function openAiUsage(usage: AcpTurnUsage | undefined) {
     prompt_tokens: prompt ?? 0,
     completion_tokens: completion ?? 0,
     total_tokens: (prompt ?? 0) + (completion ?? 0),
-    ...(cached !== undefined ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
+    ...(Object.keys(promptDetails).length ? { prompt_tokens_details: promptDetails } : {}),
     ...(reasoning !== undefined ? { completion_tokens_details: { reasoning_tokens: reasoning } } : {}),
   }
 }
