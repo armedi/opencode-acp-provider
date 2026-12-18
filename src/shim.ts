@@ -51,9 +51,22 @@ export function openAiUsage(usage: AcpTurnUsage | undefined) {
       total_tokens: usage.contextUsed,
     }
   }
-  const prompt = usage.inputTokens
+  const rawInput = usage.inputTokens
   const completion = usage.outputTokens
-  if (prompt === undefined && completion === undefined) return undefined
+  if (rawInput === undefined && completion === undefined) return undefined
+  const cacheTotal = (usage.cachedReadTokens ?? 0) + (usage.cachedWriteTokens ?? 0)
+  // Some adapters (e.g. Claude) report `inputTokens` as uncached-only while including cache tokens in `totalTokens`.
+  let prompt = rawInput
+  if (rawInput !== undefined && cacheTotal > 0 && usage.totalTokens !== undefined) {
+    const out = completion ?? 0
+    const outWithThought = out + (usage.thoughtTokens ?? 0)
+    const inclusiveDist = Math.min(Math.abs(usage.totalTokens - (rawInput + out)), Math.abs(usage.totalTokens - (rawInput + outWithThought)))
+    const separateDist = Math.min(
+      Math.abs(usage.totalTokens - (rawInput + cacheTotal + out)),
+      Math.abs(usage.totalTokens - (rawInput + cacheTotal + outWithThought)),
+    )
+    if (separateDist < inclusiveDist) prompt = rawInput + cacheTotal
+  }
   const cached =
     usage.cachedReadTokens !== undefined && prompt !== undefined && usage.cachedReadTokens <= prompt
       ? usage.cachedReadTokens
