@@ -25,6 +25,7 @@ function fakeManager(current: typeof modes | null = modes) {
   const manager = {
     get: (server: string) => (server === "claude" ? { config: { id: "claude", name: "Claude Code" } } : undefined),
     sessionModes: () => current ?? undefined,
+    loadSessionModes: async () => current ?? undefined,
     setSessionMode: async (_server: string, _key: string, modeId: string) => {
       switched.push(modeId)
     },
