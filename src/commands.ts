@@ -3,6 +3,7 @@ import type { AcpCommand } from "./acp-client.ts"
 import type { AcpServerManager, LogFn } from "./server-manager.ts"
 import { followSkillUpdates } from "./skills.ts"
 import { agentName, errorMessage } from "./util.ts"
+import { MODE_COMMAND, runModeCommand } from "./modes.ts"
 
 /**
  * Exposes the slash commands an ACP agent advertises as OpenCode commands.
@@ -87,6 +88,20 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
    * model. Refuse rather than send the text to an agent that has no such
    * command.
    */
+  const assertSessionServer = async (server: string, name: string, sessionID: string) => {
+    const state = manager.get(server)
+    if (!state) throw new Error(`ACP server "${server}" is no longer configured.`)
+    const agent = agentName(state.config)
+    const session = await ctx.session.get({ sessionID })
+    const providerID = session.model?.providerID
+    if (!providerID || serverForProvider(providerID) !== server) {
+      throw new Error(
+        `/${server}:${name} belongs to ${agent}, but this session is using ` +
+          `${providerID ?? "no model"}. Switch the session to ${agent} to run it.`,
+      )
+    }
+  }
+
   const forward = async (input: {
     server: string
     name: string
@@ -94,18 +109,7 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
     text: string
     delivery: "steer" | "queue"
   }) => {
-    const state = manager.get(input.server)
-    if (!state) throw new Error(`ACP server "${input.server}" is no longer configured.`)
-    const agent = agentName(state.config)
-
-    const session = await ctx.session.get({ sessionID: input.sessionID })
-    const providerID = session.model?.providerID
-    if (!providerID || serverForProvider(providerID) !== input.server) {
-      throw new Error(
-        `/${input.server}:${input.name} belongs to ${agent}, but this session is using ` +
-          `${providerID ?? "no model"}. Switch the session to ${agent} to run it.`,
-      )
-    }
+    await assertSessionServer(input.server, input.name, input.sessionID)
 
     const text = input.text.trim()
     await ctx.session.prompt({
@@ -116,8 +120,21 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
   }
 
   const registration = await ctx.command.transform((editor) => {
+    for (const [server, state] of manager.servers) {
+      if (state.config.disabled) continue
+      editor.add({
+        name: `${server}:${MODE_COMMAND}`,
+        description: `Show or switch the ${agentName(state.config)} session mode, e.g. plan or accept edits`,
+        execute: async ({ sessionID, prompt }) => {
+          await assertSessionServer(server, MODE_COMMAND, sessionID)
+          await runModeCommand({ ctx, manager, server, sessionID, text: typeof prompt.text === "string" ? prompt.text : "" })
+        },
+      })
+    }
     for (const [server, list] of commands) {
       for (const command of list) {
+        // This plugin's own mode command takes the name.
+        if (command.name === MODE_COMMAND) continue
         editor.add({
           name: `${server}:${command.name}`,
           description: command.description,

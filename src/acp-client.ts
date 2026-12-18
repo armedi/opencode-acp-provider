@@ -176,7 +176,37 @@ interface RpcMessage {
 
 type Pending = { resolve: (value: any) => void; reject: (reason: Error) => void; method: string }
 
+/** An ACP session mode, such as `default`, `acceptEdits` or `plan`. */
+export interface AcpMode {
+  id: string
+  name: string
+  description?: string
+}
+
+export interface AcpSessionModes {
+  currentModeId?: string
+  availableModes: AcpMode[]
+}
+
+function parseModes(value: unknown): AcpSessionModes | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const { currentModeId, availableModes } = value as { currentModeId?: unknown; availableModes?: unknown }
+  const modes = Array.isArray(availableModes)
+    ? availableModes.flatMap((mode): AcpMode[] => {
+      if (!mode || typeof mode.id !== "string" || !mode.id) return []
+      return [{
+        id: mode.id,
+        name: typeof mode.name === "string" && mode.name ? mode.name : mode.id,
+        ...(typeof mode.description === "string" && mode.description ? { description: mode.description } : {}),
+      }]
+    })
+    : []
+  if (modes.length === 0) return undefined
+  return { ...(typeof currentModeId === "string" ? { currentModeId } : {}), availableModes: modes }
+}
+
 interface SessionState {
+  modes?: AcpSessionModes
   cwd: string
   /** Extra directories granted at session/new; readable through client fs. */
   additionalDirectories?: string[]
@@ -500,6 +530,9 @@ export class AcpClient {
       this.commandWaiters.get(sessionId)?.(commands)
       this.options.onCommands?.(sessionId, commands)
       this.sessions.get(sessionId)?.onCommands?.(commands)
+    } else if (update.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
+      const session = this.sessions.get(sessionId)
+      if (session?.modes) session.modes = { ...session.modes, currentModeId: update.currentModeId }
     } else if (update.sessionUpdate === "usage_update") {
       this.log(
         "debug",
@@ -732,6 +765,7 @@ export class AcpClient {
     const effort = readEffortConfig(configOptions)
 
     this.sessions.set(sessionId, {
+      modes: parseModes(result.modes),
       cwd,
       additionalDirectories: options.additionalDirectories,
       configOptions,
@@ -852,6 +886,7 @@ export class AcpClient {
       { timeout: resume ? timeout : Math.max(60_000, timeout) },
     )
     this.sessions.set(sessionId, {
+      modes: parseModes(result.modes),
       cwd: options.cwd,
       additionalDirectories: options.additionalDirectories,
       configOptions: result.configOptions ?? [],
@@ -942,7 +977,16 @@ export class AcpClient {
   }
 
   async setMode(sessionId: string, modeId: string) {
-    return this.request("session/set_mode", { sessionId, modeId })
+    const result = await this.request("session/set_mode", { sessionId, modeId })
+    const session = this.sessions.get(sessionId)
+    if (session?.modes) session.modes = { ...session.modes, currentModeId: modeId }
+    return result
+  }
+
+  /** The session's modes as the agent last reported them, or undefined when it has none. */
+  sessionModes(sessionId: string): AcpSessionModes | undefined {
+    const modes = this.sessions.get(sessionId)?.modes
+    return modes ? { ...modes, availableModes: [...modes.availableModes] } : undefined
   }
 
   /** Send a prompt turn and stream `session/update` notifications. */

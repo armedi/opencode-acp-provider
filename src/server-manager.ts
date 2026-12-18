@@ -6,6 +6,7 @@ import {
   isAcpError,
   type AcpCommand,
   type AcpMcpServer,
+  type AcpSessionModes,
   type SessionUpdate,
   type PermissionHandler,
 } from "./acp-client.ts"
@@ -87,6 +88,8 @@ export interface AcpModelInfo {
   defaultEffort?: string
 }
 
+const modeKey = (server: string, key: string) => `${server}\u0000${key}`
+
 export interface AcpServerState {
   config: AcpServerConfig
   client?: AcpClient
@@ -106,6 +109,8 @@ export interface AcpServerState {
    * session advertises a newer list.
    */
   commands?: AcpCommand[]
+  /** The modes the agent last reported for a session, so they can be listed before this session opens one. */
+  modes?: AcpSessionModes
 }
 
 export interface AcpPermissionInput {
@@ -299,6 +304,8 @@ export class AcpServerManager {
   private cmdSkillDir?: string
   private cmdOrchestration: boolean
   private onCommands?: (server: string) => void
+  /** Modes picked for a conversation, by `modeKey`. */
+  private modeOverrides = new Map<string, string>()
   private onModels?: (server: string) => void
   private onUnsolicited?: (turn: AcpUnsolicitedTurnInfo) => void
   private unsolicitedTiming?: UnsolicitedTimingOptions
@@ -642,7 +649,8 @@ export class AcpServerManager {
       throw new Error("ACP server manager is stopped")
     }
     try {
-      if (state.config.mode) await pooled.client.setMode(session.sessionId, state.config.mode).catch(() => {})
+      const mode = this.modeOverrides.get(modeKey(pooled.server, pooled.key)) ?? state.config.mode
+      if (mode) await pooled.client.setMode(session.sessionId, mode).catch(() => {})
       await this.applyEffort(state, pooled.client, session.sessionId, selection.model, selection.effort)
     } catch (error) {
       lease?.release()
@@ -752,6 +760,7 @@ export class AcpServerManager {
     try {
       this.assertLive()
       const result = read(session)
+      this.recordModes(state, client, session.sessionId)
       if (this.discoverCommands) {
         // Commands are location-specific and may arrive just after session/new.
         const commands = await client.waitForCommands(session.sessionId, COMMAND_SNAPSHOT_TIMEOUT_MS)
@@ -930,7 +939,8 @@ export class AcpServerManager {
         throw new Error(`ACP server "${input.server}" does not expose an ACP model selector`)
       }
       const model = state.modelConfigID ? requestedModel : undefined
-      const mode = state.config.mode
+      // A mode the user picked for this conversation outlives the ACP session it was set on.
+      const mode = (input.key ? this.modeOverrides.get(modeKey(input.server, input.key)) : undefined) ?? state.config.mode
       const effort = this.requestedEffort(state, input.effort)
       const onPermission = this.permissionHandler(input.server, input.sessionKey)
 
@@ -1087,6 +1097,7 @@ export class AcpServerManager {
               await this.rememberSession(storeKey, session.sessionId)
             }
             if (mode) await client.setMode(session.sessionId, mode).catch(() => {})
+            this.recordModes(state, client, session.sessionId)
             // A restored session keeps its old model, so put the requested one back.
             if (reused && model) {
               await client.setModel(session.sessionId, model, state.modelConfigID)
@@ -1211,6 +1222,43 @@ export class AcpServerManager {
       finishStarting()
       if (key && !this.starting.has(key)) this.startCancels.delete(key)
     }
+  }
+
+  private recordModes(state: AcpServerState, client: AcpClient, sessionId: string) {
+    const modes = client.sessionModes(sessionId)
+    if (modes) state.modes = { availableModes: modes.availableModes }
+  }
+
+  /** The open ACP sessions of one OpenCode session on a server, in any directory. */
+  private pooledFor(server: string, key: string) {
+    return [...this.pools.values()].filter((pooled) => pooled.server === server && pooled.key === key && !pooled.broken)
+  }
+
+  /**
+   * The session's current and available modes: from its open ACP session, else what the agent reported for
+   * another session plus the mode this conversation will start in.
+   */
+  sessionModes(server: string, key: string): AcpSessionModes | undefined {
+    for (const pooled of this.pooledFor(server, key)) {
+      const modes = pooled.client.sessionModes(pooled.sessionId)
+      if (modes) return modes
+    }
+    const state = this.get(server)
+    if (!state?.modes) return undefined
+    const current = this.modeOverrides.get(modeKey(server, key)) ?? state.config.mode
+    return { ...(current ? { currentModeId: current } : {}), availableModes: [...state.modes.availableModes] }
+  }
+
+  /** Switch a conversation's mode now, and use it for any ACP session it opens later. */
+  async setSessionMode(server: string, key: string, modeId: string): Promise<AcpSessionModes | undefined> {
+    if (!this.get(server)) throw new Error(`Unknown ACP server: ${server}`)
+    const known = this.sessionModes(server, key)?.availableModes
+    if (known && !known.some((mode) => mode.id === modeId)) {
+      throw new Error(`${server} has no mode "${modeId}"; available: ${known.map((mode) => mode.id).join(", ")}`)
+    }
+    this.modeOverrides.set(modeKey(server, key), modeId)
+    await Promise.all(this.pooledFor(server, key).map((pooled) => pooled.client.setMode(pooled.sessionId, modeId)))
+    return this.sessionModes(server, key)
   }
 
   private onTurnFailed(poolKey: string, pooled: PooledSession, error: unknown) {

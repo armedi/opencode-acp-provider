@@ -1175,3 +1175,52 @@ test("interrupts an attached unsolicited continuation and notifies the agent", a
     await instance.stop()
   }
 })
+
+test("tracks session modes, switches a live session and keeps the choice for later sessions", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes", "--rpc-log", rpcLog] })
+  try {
+    await instance.initialize()
+    // Discovery saw the modes, so they are known before this conversation opens a session.
+    expect(instance.sessionModes("fake", "chat")?.availableModes.map((mode) => mode.id)).toEqual(["default", "acceptEdits", "plan"])
+
+    await instance.setSessionMode("fake", "chat", "plan")
+    await instance.run({ server: "fake", prompt: "hello", key: "chat", sessionKey: "chat" })
+    const setModes = () => rpcRequests(rpcLog).then((requests) => requests.filter((request) => request.method === "session/set_mode"))
+    expect((await setModes()).map((request) => request.params?.modeId)).toEqual(["plan"])
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+
+    await instance.setSessionMode("fake", "chat", "acceptEdits")
+    expect((await setModes()).map((request) => request.params?.modeId)).toEqual(["plan", "acceptEdits"])
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("acceptEdits")
+
+    await expect(instance.setSessionMode("fake", "chat", "yolo")).rejects.toThrow('fake has no mode "yolo"')
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("follows a mode change the agent reports itself", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "switch mode to plan", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("an agent without modes reports none", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "hello", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")).toBeUndefined()
+  } finally {
+    await instance.stop()
+  }
+})
