@@ -502,16 +502,32 @@ async function askViaForm(
 
   const aborted = () => signal.reason ?? new Error("aborted")
   if (signal.aborted) throw aborted()
+  // Our own id, so a form whose creation response never arrived can still be found and closed.
+  const requestedId = `frm_${randomUUID().replace(/-/g, "")}`
+  const closeForm = (id: string) =>
+    fetch(`${endpoint}/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers,
+      body: JSON.stringify({ message: "The question was cancelled because the request was interrupted." }),
+      signal: AbortSignal.timeout(2_000),
+    }).catch(() => {})
   let created: Response
   try {
     // Not tied to `signal`: a cancel while the form is being created must still learn its id to close it.
     created = await fetch(endpoint, {
       method: "POST",
       headers,
-      body: JSON.stringify({ title: "Questions", metadata: { kind: "question" }, fields: questionFields(questions) }),
+      body: JSON.stringify({
+        id: requestedId,
+        title: "Questions",
+        metadata: { kind: "question" },
+        fields: questionFields(questions),
+      }),
       signal: AbortSignal.timeout(FORM_CREATE_TIMEOUT_MS),
     })
   } catch (error) {
+    // OpenCode may have created the form before the response was lost; close it before anything else asks.
+    await closeForm(requestedId)
     // A cancelled request is not an unavailable API: no fallback to the builtin tool.
     if (signal.aborted) throw aborted()
     throw new QuestionFormError(errorMessage(error))
@@ -521,13 +537,16 @@ async function askViaForm(
     const detail = await created.text().catch(() => "")
     throw new QuestionFormError(`form API returned ${created.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`)
   }
+  // An OpenCode that ignores a caller's id reports its own.
   const form = ((await created.json().catch(() => undefined)) as any)?.data
-  if (!form?.id) {
+  const formId = typeof form?.id === "string" && form.id ? form.id : undefined
+  if (!formId) {
+    await closeForm(requestedId)
     if (signal.aborted) throw aborted()
     throw new QuestionFormError("form API did not return a form id")
   }
 
-  const formEndpoint = `${endpoint}/${encodeURIComponent(form.id)}`
+  const formEndpoint = `${endpoint}/${encodeURIComponent(formId)}`
   // The form closed on its own (answered, dismissed or gone), so there is nothing to cancel.
   let settled = false
   let pollFailures = 0
@@ -566,14 +585,7 @@ async function askViaForm(
       await sleep(FORM_POLL_MS, signal)
     }
   } catch (error) {
-    if (!settled) {
-      await fetch(formEndpoint, {
-        method: "DELETE",
-        headers,
-        body: JSON.stringify({ message: "The question was cancelled because the request was interrupted." }),
-        signal: AbortSignal.timeout(2_000),
-      }).catch(() => {})
-    }
+    if (!settled) await closeForm(formId)
     throw error
   }
 }

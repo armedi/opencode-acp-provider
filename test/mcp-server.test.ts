@@ -1120,6 +1120,49 @@ test("an approved request skips the permission check when asked again", async ()
   }
 })
 
+test("closes the form it asked for when the creation response is lost, before falling back", async () => {
+  let requestedId = ""
+  const deleted: string[] = []
+  const forms = Bun.serve({
+    port: 0,
+    fetch: async (request) => {
+      if (request.method === "POST") {
+        requestedId = ((await request.json()) as any).id
+        // The form exists, but the response carries no id, as when it is cut off.
+        return Response.json({ data: {} })
+      }
+      if (request.method === "DELETE") deleted.push(new URL(request.url).pathname)
+      return Response.json({ data: {} })
+    },
+  })
+  let builtinRuns = 0
+  const ctx = context({
+    permission: { assert: async () => {} },
+    tool: {
+      list: async () => [
+        {
+          name: "question",
+          execute: async () => {
+            builtinRuns += 1
+            return { output: { answers: [["Yes"]] } }
+          },
+        },
+      ],
+    },
+  })
+  try {
+    const answers = await askQuestions(ctx, "ses_caller", oneQuestion, new AbortController().signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    })
+    expect(requestedId).toMatch(/^frm_/)
+    expect(deleted).toEqual([`/api/session/ses_caller/form/${requestedId}`])
+    expect(builtinRuns).toBe(1)
+    expect(answers).toEqual([["Yes"]])
+  } finally {
+    forms.stop(true)
+  }
+})
+
 test("launches the stdio bridge without /usr/bin/env on Windows", () => {
   expect(bridgeCommand(undefined, "/b.mjs", "linux")).toEqual({ command: "/usr/bin/env", args: ["node", "/b.mjs"] })
   expect(bridgeCommand("/opt/node", "/b.mjs", "darwin")).toEqual({ command: "/opt/node", args: ["/b.mjs"] })
