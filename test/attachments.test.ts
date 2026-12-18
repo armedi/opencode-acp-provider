@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { attachmentOf, currentTurnAttachments, parseAttachments, promptBlocks } from "../src/attachments.ts"
+import { dirname, join } from "node:path"
+import { attachmentOf, currentTurnAttachments, defaultAttachmentDir, parseAttachments, promptBlocks } from "../src/attachments.ts"
 import { buildPrompts, historyLimits, textOf } from "../src/prompt.ts"
 import { createShim } from "../src/shim.ts"
 import type { AcpServerManager } from "../src/server-manager.ts"
@@ -49,23 +50,34 @@ test("parses the acp_attachments body field and drops malformed entries", () => 
     .toEqual([{ mediaType: "image/png", data: "eA==" }])
 })
 
-test("sends attachments as the blocks the agent supports", async () => {
-  const blocks = await promptBlocks("look", [
-    { mediaType: "image/png", data: PNG_BASE64 },
-    { mediaType: "audio/wav", data: PNG_BASE64 },
-    { mediaType: "application/pdf", data: PNG_BASE64, name: "spec sheet.pdf" },
-  ], { image: true, audio: true, embeddedContext: true })
-  expect(blocks).toEqual([
-    { type: "text", text: "look" },
-    { type: "image", data: PNG_BASE64, mimeType: "image/png" },
-    { type: "audio", data: PNG_BASE64, mimeType: "audio/wav" },
-    { type: "resource", resource: { uri: "attachment:///spec%20sheet.pdf", mimeType: "application/pdf", blob: PNG_BASE64 } },
-  ])
-})
-
-test("falls back to a temp file path for content the agent does not take inline", async () => {
+test("sends images and audio inline when supported, and spills PDFs even with embeddedContext", async () => {
   const dir = await mkdtemp(join(tmpdir(), "acp-attachments-"))
   try {
+    const blocks = await promptBlocks("look", [
+      { mediaType: "image/png", data: PNG_BASE64 },
+      { mediaType: "audio/wav", data: PNG_BASE64 },
+      { mediaType: "application/pdf", data: PNG_BASE64, name: "spec sheet.pdf" },
+    ], { image: true, audio: true, embeddedContext: true }, dir)
+    if (typeof blocks === "string") throw new Error("expected content blocks")
+    expect(blocks.slice(1)).toEqual([
+      { type: "image", data: PNG_BASE64, mimeType: "image/png" },
+      { type: "audio", data: PNG_BASE64, mimeType: "audio/wav" },
+    ])
+    const text = (blocks[0] as { text: string }).text
+    const match = /^look\n\n\[Attached file \(application\/pdf\): (.+\.pdf)\]$/.exec(text)
+    expect(match).not.toBeNull()
+    expect(await readFile(match![1]!)).toEqual(PNG)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("falls back to a private temp file and refuses to reuse untrusted pre-existing files", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "acp-attachments-"))
+  try {
+    const preExisting = join(dir, `${createHash("sha256").update(PNG).digest("hex").slice(0, 16)}.pdf`)
+    await writeFile(preExisting, "untrusted")
+
     const blocks = await promptBlocks("look", [
       { mediaType: "image/png", data: PNG_BASE64 },
       { mediaType: "application/pdf", data: PNG_BASE64 },
@@ -75,12 +87,34 @@ test("falls back to a temp file path for content the agent does not take inline"
     const text = (blocks[0] as { text: string }).text
     const match = /\[Attached file \(application\/pdf\): (.+\.pdf)\]/.exec(text)
     expect(match).not.toBeNull()
+    expect(match![1]).not.toBe(preExisting)
+    expect(await readFile(preExisting, "utf8")).toBe("untrusted")
     expect(await readFile(match![1]!)).toEqual(PNG)
-    // The same bytes map to the same file.
-    const again = await promptBlocks("", [{ mediaType: "application/pdf", data: PNG_BASE64 }], {}, dir)
-    expect(JSON.stringify(again)).toContain(match![1]!.replaceAll("\\", "\\\\"))
+    if (process.platform !== "win32") {
+      expect((await stat(match![1]!)).mode & 0o777).toBe(0o600)
+    }
+
+    // Content written by this store is reused on subsequent turns.
+    const pdfBytes = Buffer.from("%PDF-1.4\n")
+    const first = await promptBlocks("", [{ mediaType: "application/pdf", data: pdfBytes.toString("base64") }], {}, dir)
+    const second = await promptBlocks("", [{ mediaType: "application/pdf", data: pdfBytes.toString("base64") }], {}, dir)
+    expect(second).toEqual(first)
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("default attachment storage uses an owner-only temp directory and files", async () => {
+  const blocks = await promptBlocks("read", [{ mediaType: "application/pdf", data: PNG_BASE64 }], {})
+  if (typeof blocks === "string") throw new Error("expected content blocks")
+  const match = /\[Attached file \(application\/pdf\): (.+\.pdf)\]/.exec((blocks[0] as { text: string }).text)
+  expect(match).not.toBeNull()
+  const filePath = match![1]!
+  const dirPath = dirname(filePath)
+  expect(dirPath).toBe(await defaultAttachmentDir())
+  if (process.platform !== "win32") {
+    expect((await stat(dirPath)).mode & 0o777).toBe(0o700)
+    expect((await stat(filePath)).mode & 0o777).toBe(0o600)
   }
 })
 

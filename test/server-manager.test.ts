@@ -1197,7 +1197,7 @@ test("sends attachments as content blocks the agent advertises, and a path for t
   }
 })
 
-test("an agent with embedded context receives a PDF as a resource block", async () => {
+test("spills PDFs to a private file even when the agent advertises embeddedContext", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir, agentArgs: ["--echo-blocks", "--prompt-capabilities", "image,embeddedContext"] })
   try {
@@ -1209,10 +1209,9 @@ test("an agent with embedded context receives a PDF as a resource block", async 
       key: "chat",
       sessionKey: "chat",
     })
-    expect(JSON.parse(turn.text)).toEqual([
-      { type: "text", text: "read" },
-      { type: "resource", mimeType: "application/pdf" },
-    ])
+    const blocks = JSON.parse(turn.text) as Array<{ type: string; text?: string }>
+    expect(blocks.map((block) => block.type)).toEqual(["text"])
+    expect(blocks[0]?.text).toMatch(/^read\n\n\[Attached file \(application\/pdf\): .+\.pdf\]$/)
   } finally {
     await instance.stop()
   }

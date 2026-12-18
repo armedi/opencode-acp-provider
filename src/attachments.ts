@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { createHash, randomBytes } from "node:crypto"
+import { lstat, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -115,35 +115,83 @@ export function parseAttachments(value: unknown): AcpAttachment[] | undefined {
   )
 }
 
-/**
- * Write an attachment the agent cannot take inline to a temp file. Content-addressed, so the same file attached
- * again maps to the same path.
- */
-async function spill(attachment: AcpAttachment, dir: string): Promise<string> {
-  const bytes = Buffer.from(attachment.data, "base64")
-  const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16)
-  const extension = EXTENSIONS[attachment.mediaType] ?? attachment.name?.split(".").pop() ?? "bin"
-  const path = join(dir, `${hash}.${extension}`)
-  await mkdir(dir, { recursive: true })
-  await writeFile(path, bytes, { flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "EEXIST") throw error
-  })
-  return path
+const ownedFiles = new Set<string>()
+const pendingSpills = new Map<string, Promise<string>>()
+let defaultDir: Promise<string> | undefined
+
+async function isOwnPrivatePath(path: string, kind: "dir" | "file"): Promise<boolean> {
+  const info = await lstat(path).catch(() => undefined)
+  if (!info || info.isSymbolicLink()) return false
+  if (kind === "dir" ? !info.isDirectory() : !info.isFile()) return false
+  if (process.platform === "win32") return true
+  if (typeof process.getuid === "function" && info.uid !== process.getuid()) return false
+  return (info.mode & 0o077) === 0
 }
 
-export function defaultAttachmentDir() {
-  return join(tmpdir(), "opencode-acp-attachments")
+export async function defaultAttachmentDir(): Promise<string> {
+  const prev = defaultDir
+  if (prev) {
+    const existing = await prev.catch(() => undefined)
+    if (existing && (await isOwnPrivatePath(existing, "dir"))) return existing
+    if (defaultDir === prev) defaultDir = undefined
+  }
+  defaultDir ??= mkdtemp(join(tmpdir(), "opencode-acp-attachments-")).catch((error) => {
+    defaultDir = undefined
+    throw error
+  })
+  return defaultDir
+}
+
+function extensionOf(attachment: AcpAttachment): string {
+  const known = EXTENSIONS[attachment.mediaType]
+  if (known) return known
+  const candidate = attachment.name?.split(".").pop()
+  return candidate && /^[a-z0-9]{1,10}$/i.test(candidate) ? candidate.toLowerCase() : "bin"
+}
+
+/**
+ * Write an attachment the agent cannot take inline to an owner-only temp file. Content-addressed, so the same file
+ * attached again maps to the same path, while pre-existing files not created by this store are never reused.
+ */
+async function spill(attachment: AcpAttachment, dir?: string): Promise<string> {
+  const bytes = Buffer.from(attachment.data, "base64")
+  const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16)
+  const extension = extensionOf(attachment)
+  const targetDir = dir === undefined ? await defaultAttachmentDir() : (await mkdir(dir, { recursive: true, mode: 0o700 }), dir)
+  const path = join(targetDir, `${hash}.${extension}`)
+  const inFlight = pendingSpills.get(path)
+  if (inFlight) return inFlight
+  const write = (async () => {
+    try {
+      await writeFile(path, bytes, { flag: "wx", mode: 0o600 })
+      ownedFiles.add(path)
+      return path
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      if (ownedFiles.has(path) && (await isOwnPrivatePath(path, "file"))) return path
+      const unique = join(targetDir, `${hash}-${randomBytes(6).toString("hex")}.${extension}`)
+      await writeFile(unique, bytes, { flag: "wx", mode: 0o600 })
+      ownedFiles.add(unique)
+      return unique
+    }
+  })()
+  pendingSpills.set(path, write)
+  try {
+    return await write
+  } finally {
+    if (pendingSpills.get(path) === write) pendingSpills.delete(path)
+  }
 }
 
 /**
  * Build the `session/prompt` content: the text, then each attachment as the block the agent advertises support for.
- * Anything else is saved to a temp file and referenced by path, which every agent with file tools can open.
+ * Anything else is saved to a private temp file and referenced by path, which every agent with file tools can open.
  */
 export async function promptBlocks(
   text: string,
   attachments: readonly AcpAttachment[],
   capabilities: PromptCapabilities,
-  dir = defaultAttachmentDir(),
+  dir?: string,
 ): Promise<string | ContentBlock[]> {
   if (attachments.length === 0) return text
   const blocks: ContentBlock[] = []
@@ -154,10 +202,9 @@ export async function promptBlocks(
       blocks.push({ type: "image", data, mimeType: mediaType })
     } else if (mediaType.startsWith("audio/") && capabilities.audio) {
       blocks.push({ type: "audio", data, mimeType: mediaType })
-    } else if (capabilities.embeddedContext && !mediaType.startsWith("image/") && !mediaType.startsWith("audio/")) {
-      const name = attachment.name ?? `attachment-${blocks.length + 1}`
-      blocks.push({ type: "resource", resource: { uri: `attachment:///${encodeURIComponent(name)}`, mimeType: mediaType, blob: data } })
     } else {
+      // `embeddedContext` does not guarantee binary blobs are parsed as documents (e.g. codex-acp inlines them as
+      // base64 text), so PDFs and other binary files always use the private file fallback.
       references.push(`[Attached file (${mediaType}): ${await spill(attachment, dir)}]`)
     }
   }
