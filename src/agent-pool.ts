@@ -38,6 +38,7 @@ export interface AgentLaunch {
   /** Launches with different scopes never share a process. */
   scope?: string
   autoApprove?: boolean
+  elicitation?: boolean
   requestTimeoutMs?: number
   promptTimeoutMs?: number
   allowPathsOutsideCwd?: boolean
@@ -118,6 +119,7 @@ function launchKey(launch: AgentLaunch) {
     launch.cwd,
     sortedEnv,
     launch.autoApprove ?? null,
+    launch.elicitation ?? null,
     launch.requestTimeoutMs ?? null,
     launch.promptTimeoutMs ?? null,
     launch.allowPathsOutsideCwd ?? null,
@@ -399,6 +401,7 @@ export class AgentPool {
       cwd: launch.cwd,
       env: launch.env,
       autoApprove: launch.autoApprove,
+      elicitation: launch.elicitation,
       requestTimeoutMs: launch.requestTimeoutMs,
       promptTimeoutMs: launch.promptTimeoutMs,
       allowPathsOutsideCwd: launch.allowPathsOutsideCwd,
@@ -429,7 +432,7 @@ export class AgentPool {
 
 const POOLS = Symbol.for("opencode-acp-provider.agent-pools")
 /** Bump when AgentPool or AcpClient change incompatibly; copies only share a pool with the same ABI and version. */
-const AGENT_POOL_ABI = 3
+const AGENT_POOL_ABI = 4
 
 const { version } = createRequire(import.meta.url)("../package.json") as { version: string }
 

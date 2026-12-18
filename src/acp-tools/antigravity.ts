@@ -15,6 +15,25 @@ import {
   writeInput,
 } from "./shared.ts"
 
+/** `ask_question` sends `{ question, options: string[], is_multi_select }`; OpenCode's card wants its own question shape. */
+function askQuestionInput(raw: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!Array.isArray(raw?.questions)) return {}
+  const entries = raw.questions
+    .map((item) => record(item))
+    .filter((item): item is Record<string, unknown> => item !== undefined)
+  return {
+    questions: entries.map((entry, index) => ({
+      question: text(entry.question) ?? "",
+      header: entries.length > 1 ? `Question ${index + 1}` : "Question",
+      options: (Array.isArray(entry.options) ? entry.options : [])
+        .map((option) => (typeof option === "string" ? option : text(record(option)?.label)))
+        .filter((label): label is string => label !== undefined)
+        .map((label) => ({ label, description: "" })),
+      ...(entry.is_multi_select === true ? { multiple: true } : {}),
+    })),
+  }
+}
+
 export function resolveAntigravity(ctx: ToolContext): ResolvedTool | undefined {
   const name = ctx.topName ?? (ctx.priorAgent === "antigravity" ? ctx.priorRawName : undefined)
   if (!name) return undefined
@@ -110,6 +129,8 @@ export function resolveAntigravity(ctx: ToolContext): ResolvedTool | undefined {
     }
     case "search_web":
       return resolved("websearch", websearchInput({ query: text(raw?.query) }))
+    case "ask_question":
+      return resolved("question", askQuestionInput(raw))
     default:
       if (isOpencodeQuestionName(name)) return resolved("question", questionInput(raw))
       return resolved(name, raw ? { ...raw } : {})

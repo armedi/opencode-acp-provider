@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { Schema } from "effect"
-import { createMcpServer, bridgeCommand, parseModelRef } from "../src/mcp-server.ts"
+import { askQuestions, createMcpServer, bridgeCommand, parseModelRef } from "../src/mcp-server.ts"
 
 function context(overrides: Record<string, any> = {}) {
   return {
@@ -830,6 +830,55 @@ test("falls back to the builtin question tool when the form API is unavailable",
   } finally {
     lease.release()
     await server.close()
+    forms.stop(true)
+  }
+})
+
+test("askQuestions returns answers from the form API or the builtin question tool", async () => {
+  const forms = Bun.serve({
+    port: 0,
+    fetch: async (request) => {
+      const url = new URL(request.url)
+      if (request.method === "POST") return Response.json({ data: { id: "frm_ask" } })
+      if (url.pathname.endsWith("/frm_ask")) {
+        return Response.json({ data: { state: { status: "answered", answer: { q0: "Red", q1: ["Apple", "Kiwi"] } } } })
+      }
+      return new Response("not found", { status: 404 })
+    },
+  })
+  const questions = [
+    { header: "Question 1", question: "Which color?", options: [{ label: "Red", description: "" }] },
+    { header: "Question 2", question: "Which fruits?", options: [{ label: "Apple", description: "" }], multiple: true },
+  ]
+  const builtinCalls: unknown[] = []
+  const ctx = context({
+    tool: {
+      list: async () => [
+        {
+          name: "question",
+          execute: async (args: unknown) => {
+            builtinCalls.push(args)
+            return { output: { answers: [["Blue"], []] } }
+          },
+        },
+      ],
+    },
+  })
+  const signal = new AbortController().signal
+  try {
+    const viaForm = await askQuestions(ctx, "ses_caller", questions, signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    })
+    expect(viaForm).toEqual([["Red"], ["Apple", "Kiwi"]])
+    expect(builtinCalls).toEqual([])
+
+    const viaBuiltin = await askQuestions(ctx, "ses_caller", questions, signal)
+    expect(viaBuiltin).toEqual([["Blue"], []])
+    expect(builtinCalls).toEqual([{ questions }])
+
+    const noTool = context()
+    await expect(askQuestions(noTool, "ses_caller", questions, signal)).rejects.toThrow("question tool is not available")
+  } finally {
     forms.stop(true)
   }
 })

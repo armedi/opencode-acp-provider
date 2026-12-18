@@ -1,0 +1,175 @@
+import { describe, expect, test } from "bun:test"
+import { answerElicitation, readElicitationForm } from "../src/elicitation.ts"
+
+/** The form `agy acp` 1.6 sends for a two-question `ask_question`, in its own property order. */
+const antigravityForm = {
+  sessionId: "sess-1",
+  toolCallId: "call-1",
+  mode: "form",
+  message: "The agent has 2 questions.",
+  requestedSchema: {
+    type: "object",
+    properties: {
+      q2: {
+        type: "array",
+        title: "Which fruits?",
+        items: {
+          anyOf: [
+            { const: "1", title: "Apple" },
+            { const: "2", title: "Banana" },
+            { const: "3", title: "Cherry" },
+          ],
+        },
+      },
+      q2_other: { type: "string", title: "Other", description: "Optional free-form answer to: Which fruits?" },
+      q1: {
+        type: "string",
+        title: "Which color?",
+        oneOf: [
+          { const: "1", title: "Red" },
+          { const: "2", title: "Blue" },
+        ],
+      },
+      q1_other: { type: "string", title: "Other", description: "Optional free-form answer to: Which color?" },
+    },
+  },
+}
+
+describe("readElicitationForm", () => {
+  test("turns Antigravity's form into ordered OpenCode questions", () => {
+    const form = readElicitationForm(antigravityForm)
+    expect(form?.questions).toEqual([
+      {
+        question: "Which color?",
+        header: "Question 1",
+        options: [
+          { label: "Red", description: "" },
+          { label: "Blue", description: "" },
+        ],
+      },
+      {
+        question: "Which fruits?",
+        header: "Question 2",
+        options: [
+          { label: "Apple", description: "" },
+          { label: "Banana", description: "" },
+          { label: "Cherry", description: "" },
+        ],
+        multiple: true,
+      },
+    ])
+  })
+
+  test("orders q10 after q2", () => {
+    const choice = (title: string) => ({ type: "string", title, oneOf: [{ const: "1", title: "Yes" }] })
+    const form = readElicitationForm({
+      requestedSchema: { properties: { q10: choice("Tenth"), q2: choice("Second"), q1: choice("First") } },
+    })
+    expect(form?.questions.map((question) => question.question)).toEqual(["First", "Second", "Tenth"])
+  })
+
+  test("maps chosen labels back to values and typed text to the companion field", () => {
+    const form = readElicitationForm(antigravityForm)!
+    expect(form.respond([["Blue"], ["Apple", "Cherry", "Mango"]])).toEqual({
+      action: "accept",
+      content: { q1: "2", q2: ["1", "3"], q2_other: "Mango" },
+    })
+    expect(form.respond([["Green"], []])).toEqual({ action: "accept", content: { q1_other: "Green" } })
+  })
+
+  test("cancels when nothing was answered", () => {
+    const form = readElicitationForm(antigravityForm)!
+    expect(form.respond([[], []])).toEqual({ action: "cancel" })
+    expect(form.respond([])).toEqual({ action: "cancel" })
+  })
+
+  test("keeps duplicate option titles distinguishable", () => {
+    const form = readElicitationForm({
+      requestedSchema: {
+        properties: {
+          q1: { type: "string", title: "Pick", oneOf: [{ const: "a", title: "Same" }, { const: "b", title: "Same" }] },
+        },
+      },
+    })!
+    expect(form.questions[0].options.map((option) => option.label)).toEqual(["Same", "Same (2)"])
+    expect(form.respond([["Same (2)"]])).toEqual({ action: "accept", content: { q1: "b" } })
+  })
+
+  test("reads enums, booleans, and free-text fields from other agents", () => {
+    const form = readElicitationForm({
+      requestedSchema: {
+        properties: {
+          env: { type: "string", title: "Environment", enum: ["dev", "prod"] },
+          confirm: { type: "boolean", title: "Deploy now?" },
+          note: { type: "string", description: "Release note" },
+        },
+      },
+    })!
+    expect(form.questions.map((question) => question.question)).toEqual(["Environment", "Deploy now?", "Release note"])
+    expect(form.respond([["prod"], ["No"], ["ship it"]])).toEqual({
+      action: "accept",
+      content: { env: "prod", confirm: false, note: "ship it" },
+    })
+  })
+
+  test("rejects forms OpenCode cannot ask", () => {
+    expect(readElicitationForm({ mode: "url", requestedSchema: antigravityForm.requestedSchema })).toBeUndefined()
+    expect(readElicitationForm({ requestedSchema: { properties: {} } })).toBeUndefined()
+    expect(readElicitationForm({ requestedSchema: { properties: { n: { type: "number" } } } })).toBeUndefined()
+    expect(readElicitationForm({ requestedSchema: { properties: { o: { type: "object" } } } })).toBeUndefined()
+  })
+})
+
+describe("answerElicitation", () => {
+  const signal = new AbortController().signal
+
+  test("asks the questions and returns the agent's content", async () => {
+    const asked: unknown[] = []
+    const result = await answerElicitation(
+      antigravityForm,
+      async (questions) => {
+        asked.push(questions.length)
+        return [["Red"], ["Banana"]]
+      },
+      signal,
+    )
+    expect(asked).toEqual([2])
+    expect(result).toEqual({ action: "accept", content: { q1: "1", q2: ["2"] } })
+  })
+
+  test("declines without asking when the form is unsupported", async () => {
+    let asked = false
+    const result = await answerElicitation(
+      { mode: "url" },
+      async () => {
+        asked = true
+        return []
+      },
+      signal,
+    )
+    expect(result).toEqual({ action: "decline" })
+    expect(asked).toBe(false)
+  })
+
+  test("cancels when the question is dismissed or the turn is interrupted", async () => {
+    const dismissed = await answerElicitation(
+      antigravityForm,
+      async () => {
+        throw new Error("The user dismissed this question")
+      },
+      signal,
+    )
+    expect(dismissed).toEqual({ action: "cancel" })
+
+    const controller = new AbortController()
+    const interrupted = await answerElicitation(
+      antigravityForm,
+      async () => {
+        controller.abort()
+        return [["Red"], []]
+      },
+      controller.signal,
+    )
+    expect(interrupted).toEqual({ action: "cancel" })
+  })
+})

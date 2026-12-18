@@ -570,6 +570,75 @@ function buildInstructions(tools: McpTool[]) {
   return lines.join("\n")
 }
 
+function findTool<T extends { name?: string; id?: string }>(available: readonly T[], ...names: string[]): T | undefined {
+  for (const name of names) {
+    const match =
+      available.find((tool) => tool.name === name) ??
+      available.find((tool) => tool.name === `opencode.${name}`) ??
+      available.find((tool) => tool.id === `opencode.tool.${name}`) ??
+      available.find((tool) => tool.id?.endsWith(`.${name}`))
+    if (match) return match
+  }
+  return undefined
+}
+
+async function invokeTool(ctx: Ctx, sessionKey: string, tool: any, args: any, signal: AbortSignal) {
+  const session = await ctx.session.get({ sessionID: sessionKey as any }).catch(() => undefined)
+  // The public plugin API exposes tool.execute, not the session's tool
+  // pipeline, so `execute.before`/`after` hooks do not run for MCP-originated
+  // calls. The wrapped builtins assert their own permissions.
+  const context = {
+    sessionID: sessionKey,
+    agent: (session as any)?.agent ?? "build",
+    messageID: randomUUID(),
+    id: randomUUID(),
+    signal,
+    progress: async () => {},
+  }
+  return tool.execute(args, context)
+}
+
+/** Ask through the local form API when the server has one, else through the builtin question tool. */
+async function askUser(
+  ctx: Ctx,
+  sessionKey: string,
+  builtin: any,
+  args: any,
+  signal: AbortSignal,
+  localService?: LocalServiceSource,
+  log?: LogFn,
+) {
+  const service = typeof localService === "function" ? await localService() : localService
+  if (service) {
+    try {
+      return await askViaForm(ctx, service, sessionKey, args, signal, log)
+    } catch (error) {
+      if (!(error instanceof QuestionFormError)) throw error
+      log?.("warn", `question form API unavailable (${error.message}); using the builtin question tool`)
+    }
+  }
+  if (!builtin) throw new Error("OpenCode's question tool is not available")
+  return await invokeTool(ctx, sessionKey, builtin, args, signal)
+}
+
+/**
+ * Ask the user questions in an OpenCode session, the way the MCP `question`
+ * tool does, and return the answers per question.
+ */
+export async function askQuestions(
+  ctx: Ctx,
+  sessionKey: string,
+  questions: unknown[],
+  signal: AbortSignal,
+  options: { localService?: LocalServiceSource; log?: LogFn } = {},
+): Promise<string[][]> {
+  const builtin = findTool(await ctx.tool.list().catch(() => []), "question")
+  const result = await askUser(ctx, sessionKey, builtin, { questions }, signal, options.localService, options.log)
+  const answers = result?.output?.answers ?? result?.metadata?.answers
+  if (!Array.isArray(answers)) throw new Error("The question returned no answers")
+  return answers.map((answer: unknown) => (Array.isArray(answer) ? answer.map(String) : []))
+}
+
 async function buildTools(
   ctx: Ctx,
   sessionKey: string,
@@ -579,34 +648,8 @@ async function buildTools(
 ): Promise<McpTool[]> {
   const tools: McpTool[] = []
   const available = await ctx.tool.list().catch(() => [])
-
-  const find = (...names: string[]) => {
-    for (const name of names) {
-      const match =
-        available.find((tool) => tool.name === name) ??
-        available.find((tool) => tool.name === `opencode.${name}`) ??
-        available.find((tool) => tool.id === `opencode.tool.${name}`) ??
-        available.find((tool) => tool.id?.endsWith(`.${name}`))
-      if (match) return match
-    }
-    return undefined
-  }
-
-  const invoke = async (tool: any, args: any, signal: AbortSignal) => {
-    const session = await ctx.session.get({ sessionID: sessionKey }).catch(() => undefined)
-    // The public plugin API exposes tool.execute, not the session's tool
-    // pipeline, so `execute.before`/`after` hooks do not run for MCP-originated
-    // calls. The wrapped builtins assert their own permissions.
-    const context = {
-      sessionID: sessionKey,
-      agent: session?.agent ?? "build",
-      messageID: randomUUID(),
-      id: randomUUID(),
-      signal,
-      progress: async () => {},
-    }
-    return tool.execute(args, context)
-  }
+  const find = (...names: string[]) => findTool(available, ...names)
+  const invoke = (tool: any, args: any, signal: AbortSignal) => invokeTool(ctx, sessionKey, tool, args, signal)
 
   const backstop = available.find((tool) => tool.id === "backstop_check")
   const backstopSchema = backstop && schemaRecord(nativeSchema(backstop.input))
@@ -722,18 +765,8 @@ async function buildTools(
           ),
         },
       }, ["questions"]),
-      call: async (args, signal) => {
-        const service = typeof localService === "function" ? await localService() : localService
-        if (service) {
-          try {
-            return toMcpResult(await askViaForm(ctx, service, sessionKey, args ?? {}, signal, log))
-          } catch (error) {
-            if (!(error instanceof QuestionFormError)) throw error
-            log?.("warn", `question form API unavailable (${error.message}); using the builtin question tool`)
-          }
-        }
-        return toMcpResult(await invoke(question, args ?? {}, signal))
-      },
+      call: async (args, signal) =>
+        toMcpResult(await askUser(ctx, sessionKey, question, args ?? {}, signal, localService, log)),
     })
   }
 

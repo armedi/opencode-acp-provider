@@ -50,6 +50,8 @@ const replies = new Map()
 let nextRequest = 1000
 
 const runningTurns = new Map()
+/** Whether the client advertised form elicitation in `initialize`. */
+let clientElicitation = false
 
 function argument(name) {
   const index = process.argv.indexOf(name)
@@ -137,6 +139,7 @@ function handle(message) {
 
   switch (message.method) {
     case "initialize": {
+      clientElicitation = Boolean(message.params?.clientCapabilities?.elicitation?.form)
       const gate = argument("--initialize-gate")
       if (gate && !existsSync(gate)) {
         setTimeout(() => handle(message), 10)
@@ -446,6 +449,54 @@ function handle(message) {
             update(sessionId, { sessionUpdate: "usage_update", used: 42, size: 200 })
           })()
         }, 40)
+        return
+      }
+      if (/\belicit\b/i.test(text)) {
+        // Mirrors Antigravity 1.6's `ask_question` form, captured from `agy acp`.
+        void (async () => {
+          if (!clientElicitation) {
+            update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "elicit:unsupported" } })
+            send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
+            return
+          }
+          const reply = await ask("elicitation/create", {
+            sessionId,
+            toolCallId: "call-ask",
+            mode: "form",
+            message: "The agent has 2 questions.",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                q2: {
+                  type: "array",
+                  title: "Which fruits?",
+                  items: {
+                    anyOf: [
+                      { const: "1", title: "Apple" },
+                      { const: "2", title: "Banana" },
+                      { const: "3", title: "Cherry" },
+                    ],
+                  },
+                },
+                q2_other: { type: "string", title: "Other", description: "Optional free-form answer to: Which fruits?" },
+                q1: {
+                  type: "string",
+                  title: "Which color?",
+                  oneOf: [
+                    { const: "1", title: "Red" },
+                    { const: "2", title: "Blue" },
+                  ],
+                },
+                q1_other: { type: "string", title: "Other", description: "Optional free-form answer to: Which color?" },
+              },
+            },
+          })
+          update(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `elicit:${JSON.stringify(reply?.result ?? reply?.error ?? null)}` },
+          })
+          send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
+        })()
         return
       }
       if (/\bpermission\b/i.test(text)) {        void (async () => {
