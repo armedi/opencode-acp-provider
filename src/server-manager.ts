@@ -652,6 +652,11 @@ export class AcpServerManager {
           return undefined
         })
       : undefined
+    if (this.disposed || pooled.broken) {
+      lease?.release()
+      this.assertLive()
+      throw new Error(`ACP session for key ${pooled.key.slice(0, 24)} was closed while changing selection`)
+    }
     const sessionIdRef = { id: "" }
     const callbacks = this.sessionCallbacks(state, poolKey, pooled.sessionKey, sessionIdRef)
     await this.replaceSession(state, pooled, selection, poolKey, catalog, lease, sessionIdRef, callbacks)
@@ -1101,6 +1106,8 @@ export class AcpServerManager {
                   ...callbacks,
                 })
                 .catch(async (error) => {
+                  // A stopped manager must not touch the store another manager may now use.
+                  this.assertLive()
                   // Only the agent can say the session is gone; a timeout or exit leaves it resumable.
                   if (!agentRefused(error) || !client.alive) throw error
                   this.log(
@@ -1143,10 +1150,10 @@ export class AcpServerManager {
             }
             // Set effort after model: changing models can reset it.
             await this.applyEffort(state, client, session.sessionId, model, effort)
-            this.assertLive()
-            if (!client.alive) throw new Error(`ACP server "${input.server}" exited while opening a session`)
             // Stored only once usable, so a failed setup never leaves an association to undo.
             await this.rememberSession(storeKey, session.sessionId)
+            this.assertLive()
+            if (!client.alive) throw new Error(`ACP server "${input.server}" exited while opening a session`)
           } catch (error) {
             lease?.release()
             // The reservation stays until the close finishes, so a concurrent turn waits for it instead of
@@ -1211,9 +1218,17 @@ export class AcpServerManager {
           pooled.activeUnsolicited.finish("end_turn")
         }
         const k = modeKey(pooled.server, pooled.key)
-        await this.runControl(k, () => this.select(state, pooled, { model, effort }, poolKey, catalog))
+        const selected = this.runControl(k, async () => {
+          // The pool can close or the manager stop while this waited behind another control step.
+          this.assertLive()
+          if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
+          if (input.signal?.aborted) return
+          await this.select(state, pooled, { model, effort }, poolKey, catalog)
+        })
+        // A cancelled turn stops waiting; the queued step then sees the abort and does nothing.
+        await untilAborted(selected, input.signal)
         // A mode switch queued meanwhile must reach the session before the prompt does.
-        await this.waitControlIdle(k)
+        await this.waitControlIdle(k, input.signal)
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
         if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
         let prompt =
@@ -1308,7 +1323,10 @@ export class AcpServerManager {
    */
   async loadSessionModes(server: string, key: string): Promise<AcpSessionModes | undefined> {
     const k = modeKey(server, key)
-    if (!this.modeOverridesLoaded.has(k)) await this.runControl(k, () => this.loadModeOverride(k))
+    // An open session reports its own mode, and without a store there is nothing to read.
+    if (this.sessions && !this.modeOverridesLoaded.has(k) && !this.pooledFor(server, key).length) {
+      await this.runControl(k, () => this.loadModeOverride(k))
+    }
     return this.sessionModes(server, key)
   }
 
@@ -1336,12 +1354,15 @@ export class AcpServerManager {
     return (this.controls.get(k)?.depth ?? 0) > 0
   }
 
-  /** Wait until no control step is queued or running, including ones queued while waiting. */
-  private async waitControlIdle(k: string) {
-    while (true) {
+  /**
+   * Wait until no control step is queued or running, including ones queued while waiting. Returns early
+   * once `signal` aborts, since a cancelled turn sends nothing.
+   */
+  private async waitControlIdle(k: string, signal?: AbortSignal) {
+    while (!signal?.aborted) {
       const control = this.controls.get(k)
       if (!control?.depth) return
-      await control.queue
+      await untilAborted(control.queue, signal)
     }
   }
 
@@ -1912,6 +1933,26 @@ function isUnknownSession(error: unknown) {
   if (!agentRefused(error)) return false
   if (error.code === ACP_UNKNOWN_SESSION) return true
   return /unknown (acp )?session|session .*not found|session .*does not exist/i.test(error.message)
+}
+
+/** Settle with `promise`, or resolve as soon as `signal` aborts, leaving `promise` to finish on its own. */
+async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return undefined
+  }
+  let onAbort = () => {}
+  const aborted = new Promise<undefined>((resolve) => {
+    onAbort = () => resolve(undefined)
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([promise, aborted])
+  } finally {
+    signal.removeEventListener("abort", onAbort)
+    promise.catch(() => {})
+  }
 }
 
 /** The agent answered the request with an error, as opposed to a timeout, cancel, or exit. */

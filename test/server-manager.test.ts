@@ -1635,6 +1635,29 @@ test("a restored session whose saved mode is refused stays resumable", async () 
   }
 })
 
+test("a turn waiting behind a slow mode switch can be cancelled at once", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-set-mode", "plan", "--set-mode-delay", "600"],
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    const switching = instance.setSessionMode("fake", "chat", "plan")
+    const controller = new AbortController()
+    const turn = instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat", signal: controller.signal })
+    await wait(50)
+    const cancelledAt = Date.now()
+    controller.abort()
+    expect((await turn).stopReason).toBe("cancelled")
+    expect(Date.now() - cancelledAt).toBeLessThan(300)
+    await switching
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("a stopped manager refuses mode switches", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })
