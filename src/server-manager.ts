@@ -1007,6 +1007,7 @@ export class AcpServerManager {
           }
           existing.active += 1
           finishStarting()
+          this.observeState(existing)
           try {
             if (key && this.startCancels.delete(key)) {
               existing.client.cancelTurn(existing.sessionId, this)
@@ -1017,6 +1018,7 @@ export class AcpServerManager {
             })
           } finally {
             existing.active = Math.max(0, existing.active - 1)
+            this.observeState(existing)
           }
         })
         existing.queue = run.catch(() => {})
@@ -1301,7 +1303,10 @@ export class AcpServerManager {
           await client.setMode(sessionId, override)
         } catch (error) {
           // Clear a rejected deferred override so subsequent turns recover instead of failing repeatedly.
-          if (this.modeOverrides.get(k) === override) this.modeOverrides.delete(k)
+          if (this.modeOverrides.get(k) === override) {
+            this.modeOverrides.delete(k)
+            this.onSessionState?.(server, key)
+          }
           throw error
         }
       }
@@ -1324,6 +1329,7 @@ export class AcpServerManager {
           await client.setMode(sessionId, next.modeId)
         }
         this.modeOverrides.set(k, next.modeId)
+        this.onSessionState?.(server, key)
         next.resolve()
       } catch (error) {
         next.reject(error)
@@ -1433,7 +1439,8 @@ export class AcpServerManager {
   /** Drop a pooled session on our side, leaving its stored id unless callers forget it. */
   private async dropPool(poolKey: string, pooled: PooledSession) {
     pooled.broken = true
-    if (this.pools.get(poolKey) === pooled) this.pools.delete(poolKey)
+    const removed = this.pools.get(poolKey) === pooled
+    if (removed) this.pools.delete(poolKey)
     const turns = new Set(pooled.pendingContinuations.values())
     if (pooled.activeUnsolicited) turns.add(pooled.activeUnsolicited)
     pooled.pendingContinuations.clear()
@@ -1444,6 +1451,7 @@ export class AcpServerManager {
     const error = new Error(`ACP session ${pooled.sessionId} was closed`)
     for (const turn of turns) turn.fail(error)
     pooled.mcpRelease?.()
+    if (removed) this.onSessionState?.(pooled.server, pooled.key)
     await pooled.client.closeSession(pooled.sessionId, this).catch(() => {})
   }
 

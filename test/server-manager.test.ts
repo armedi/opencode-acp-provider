@@ -1401,3 +1401,48 @@ test("reports a conversation's ACP state and announces its changes", async () =>
     await instance.stop()
   }
 })
+
+test("announces disconnection on pool eviction and idle state after a background continuation finishes", async () => {
+  const dir = await cwd()
+  const snapshots: Array<{ key: string; connected: boolean; busy: boolean }> = []
+  const woken: Array<{ token: string; text: string }> = []
+  let instance!: AcpServerManager
+  instance = manager({
+    defaultCwd: dir,
+    maxSessions: 1,
+    unsolicitedTiming: { awaitingResponseMs: 300, postUsageMs: 30, messageIdleMs: 120 },
+    onUnsolicited: (turn) => woken.push(turn),
+    onSessionState: (server, key) => {
+      const state = instance.sessionState(server, key)
+      snapshots.push({ key, connected: state.connected, busy: state.busy })
+    },
+  }).instance
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", key: "ses_bg", sessionKey: "ses_bg", prompt: "background-shell" })
+    expect(await until(() => woken.length === 1)).toBe(true)
+
+    snapshots.length = 0
+    await instance.run({
+      server: "fake",
+      key: "ses_bg",
+      sessionKey: "ses_bg",
+      prompt: { fresh: woken[0]!.text, reused: woken[0]!.text },
+      continuation: woken[0]!.token,
+    })
+    const bgEvents = snapshots.filter((item) => item.key === "ses_bg")
+    expect(bgEvents.some((item) => item.busy)).toBe(true)
+    expect(bgEvents.at(-1)).toEqual({ key: "ses_bg", connected: true, busy: false })
+
+    // Evicting ses_bg publishes connected: false for ses_bg.
+    snapshots.length = 0
+    await instance.run({ server: "fake", key: "other", sessionKey: "other", prompt: "evict" })
+    expect(snapshots.filter((item) => item.key === "ses_bg").at(-1)).toEqual({
+      key: "ses_bg",
+      connected: false,
+      busy: false,
+    })
+  } finally {
+    await instance.stop()
+  }
+})
