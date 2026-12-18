@@ -1136,10 +1136,14 @@ export class AcpServerManager {
             }
             // Set effort after model: changing models can reset it.
             await this.applyEffort(state, client, session.sessionId, model, effort)
+            const assertUsable = () => {
+              this.assertLive()
+              if (!client.alive) throw new Error(`ACP server "${input.server}" exited while opening a session`)
+            }
             // Stored only once usable, so a failed setup never leaves an association to undo.
+            assertUsable()
             await this.rememberSession(storeKey, session.sessionId)
-            this.assertLive()
-            if (!client.alive) throw new Error(`ACP server "${input.server}" exited while opening a session`)
+            assertUsable()
           } catch (error) {
             lease?.release()
             // The reservation stays until the close finishes, so a concurrent turn waits for it instead of
@@ -1204,15 +1208,20 @@ export class AcpServerManager {
           pooled.activeUnsolicited.finish("end_turn")
         }
         const k = modeKey(pooled.server, pooled.key)
+        let selecting = false
         const selected = this.runControl(k, async () => {
           // The pool can close or the manager stop while this waited behind another control step.
           this.assertLive()
           if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
           if (input.signal?.aborted) return
+          selecting = true
           await this.select(state, pooled, { model, effort }, poolKey, catalog)
         })
-        // A cancelled turn stops waiting; the queued step then sees the abort and does nothing.
+        // A turn cancelled while its step is still queued stops waiting, and the step then does nothing.
+        // Once selection has started it may be swapping the session, so the turn keeps this queue until
+        // it finishes.
         await untilAborted(selected, input.signal)
+        if (selecting) await selected
         // A mode switch queued meanwhile must reach the session before the prompt does.
         await this.waitControlIdle(k, input.signal)
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
@@ -1755,7 +1764,9 @@ export class AcpServerManager {
 
     let tokens: { before: number; after: number } | undefined
     pooled.pending += 1
-    const run = pooled.queue.then(() => {
+    const run = pooled.queue.then(async () => {
+      // A selection or mode step may still be swapping the session.
+      await this.waitControlIdle(modeKey(pooled.server, pooled.key))
       if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
       return pooled.client.prompt(pooled.sessionId, "/compact", {
         owner: this,
