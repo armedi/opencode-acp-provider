@@ -571,6 +571,7 @@ export default Plugin.define({
             manager,
             serverForProvider: (providerID) => serverForProvider.get(providerID),
             log,
+            localService: () => readLocalService(),
           })
         } catch (error) {
           commandBridge = undefined

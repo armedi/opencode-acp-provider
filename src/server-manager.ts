@@ -656,8 +656,9 @@ export class AcpServerManager {
       throw new Error("ACP server manager is stopped")
     }
     try {
-      const mode = this.modeOverrides.get(modeKey(pooled.server, pooled.key)) ?? state.config.mode
-      if (mode) await pooled.client.setMode(session.sessionId, mode).catch(() => {})
+      const override = this.modeOverrides.get(modeKey(pooled.server, pooled.key))
+      if (override) await pooled.client.setMode(session.sessionId, override)
+      else if (state.config.mode) await pooled.client.setMode(session.sessionId, state.config.mode).catch(() => {})
       await this.applyEffort(state, pooled.client, session.sessionId, selection.model, selection.effort)
     } catch (error) {
       lease?.release()
@@ -947,7 +948,8 @@ export class AcpServerManager {
       }
       const model = state.modelConfigID ? requestedModel : undefined
       // A mode the user picked for this conversation outlives the ACP session it was set on.
-      const mode = (input.key ? this.modeOverrides.get(modeKey(input.server, input.key)) : undefined) ?? state.config.mode
+      const modeOverride = input.key ? this.modeOverrides.get(modeKey(input.server, input.key)) : undefined
+      const mode = modeOverride ?? state.config.mode
       const effort = this.requestedEffort(state, input.effort)
       const onPermission = this.permissionHandler(input.server, input.sessionKey)
 
@@ -1103,7 +1105,8 @@ export class AcpServerManager {
               }
               await this.rememberSession(storeKey, session.sessionId)
             }
-            if (mode) await client.setMode(session.sessionId, mode).catch(() => {})
+            if (modeOverride) await client.setMode(session.sessionId, modeOverride)
+            else if (mode) await client.setMode(session.sessionId, mode).catch(() => {})
             this.recordModes(state, client, session.sessionId)
             // A restored session keeps its old model, so put the requested one back.
             if (reused && model) {
@@ -1267,8 +1270,11 @@ export class AcpServerManager {
     if (known && !known.some((mode) => mode.id === modeId)) {
       throw new Error(`${server} has no mode "${modeId}"; available: ${known.map((mode) => mode.id).join(", ")}`)
     }
+    const live = this.pooledFor(server, key).filter(
+      (pooled) => clientModes(pooled.client, pooled.sessionId)?.currentModeId !== modeId,
+    )
+    await Promise.all(live.map((pooled) => pooled.client.setMode(pooled.sessionId, modeId)))
     this.modeOverrides.set(modeKey(server, key), modeId)
-    await Promise.all(this.pooledFor(server, key).map((pooled) => pooled.client.setMode(pooled.sessionId, modeId)))
     return this.sessionModes(server, key)
   }
 

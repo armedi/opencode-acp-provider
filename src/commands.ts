@@ -3,7 +3,7 @@ import type { AcpCommand } from "./acp-client.ts"
 import type { AcpServerManager, LogFn } from "./server-manager.ts"
 import { followSkillUpdates } from "./skills.ts"
 import { agentName, errorMessage } from "./util.ts"
-import { MODE_COMMAND, runModeCommand } from "./modes.ts"
+import { MODE_COMMAND, runModeCommand, type LocalServiceSource } from "./modes.ts"
 
 /**
  * Exposes the slash commands an ACP agent advertises as OpenCode commands.
@@ -25,18 +25,21 @@ export interface CommandBridgeOptions {
   /** ACP server behind an OpenCode provider id, or undefined for other providers. */
   serverForProvider: (providerID: string) => string | undefined
   log: LogFn
+  /** Local OpenCode service for creating forms when `ctx.session.form` is unavailable. */
+  localService?: LocalServiceSource
 }
 
 interface RegisteredCommand {
   name: string
   description?: string
+  local?: "mode"
 }
 
 /** Plugin storage key for the last command lists the agents advertised. */
 export const COMMAND_CACHE_KEY = "commands.v1"
 
 export async function createCommandBridge(options: CommandBridgeOptions): Promise<AcpCommandBridge> {
-  const { ctx, manager, serverForProvider, log } = options
+  const { ctx, manager, serverForProvider, log, localService } = options
   // Seeded from the previous run so the commands are registered while the
   // plugin is still in setup. See `readCache`.
   const commands = await readCache(ctx, manager, log)
@@ -56,10 +59,13 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
       if (state.config.disabled) continue
       // Not reported yet: keep the cached list until the agent sends its own.
       if (state.commands === undefined && !state.modes) continue
+      const hasModes = Boolean(state.modes)
       const advertised = state.commands === undefined
-        ? (commands.get(id) ?? []).filter((command) => command.name !== MODE_COMMAND)
-        : forwardable(state.commands, skills)
-      const forwarded = state.modes ? [modeCommand(state.config), ...advertised] : advertised
+        ? (commands.get(id) ?? []).filter((command) => !command.local)
+        : forwardable(state.commands, skills, hasModes)
+      const forwarded = hasModes
+        ? [modeCommand(state.config), ...advertised.filter((command) => command.name !== MODE_COMMAND)]
+        : advertised
       const previous = commands.get(id)
       if (forwarded.length) {
         commands.set(id, forwarded)
@@ -75,9 +81,11 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
     const cache: Record<string, Array<Record<string, string>>> = Object.fromEntries(
       [...commands].map(([id, list]) => [
         id,
-        list.map(({ name, description }): Record<string, string> =>
-          description === undefined ? { name } : { name, description },
-        ),
+        list.map(({ name, description, local }): Record<string, string> => ({
+          name,
+          ...(description !== undefined ? { description } : {}),
+          ...(local ? { local } : {}),
+        })),
       ]),
     )
     await ctx.storage.set(COMMAND_CACHE_KEY, cache).catch((error) => {
@@ -125,13 +133,20 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
   const registration = await ctx.command.transform((editor) => {
     for (const [server, list] of commands) {
       for (const command of list) {
-        if (command.name === MODE_COMMAND) {
+        if (command.local === "mode") {
           editor.add({
             name: `${server}:${command.name}`,
             description: command.description,
             execute: async ({ sessionID, prompt }) => {
               await assertSessionServer(server, command.name, sessionID)
-              await runModeCommand({ ctx, manager, server, sessionID, text: typeof prompt.text === "string" ? prompt.text : "" })
+              await runModeCommand({
+                ctx,
+                manager,
+                server,
+                sessionID,
+                text: typeof prompt.text === "string" ? prompt.text : "",
+                localService,
+              })
             },
           })
           continue
@@ -210,9 +225,13 @@ async function readCache(
     if (!state || state.config.disabled || !Array.isArray(list)) continue
     const valid = list.flatMap((entry): RegisteredCommand[] => {
       if (!entry || typeof entry !== "object") return []
-      const { name, description } = entry as { name?: unknown; description?: unknown }
+      const { name, description, local } = entry as { name?: unknown; description?: unknown; local?: unknown }
       if (typeof name !== "string" || !name) return []
-      return [{ name, ...(typeof description === "string" ? { description } : {}) }]
+      return [{
+        name,
+        ...(typeof description === "string" ? { description } : {}),
+        ...(local === "mode" ? { local: "mode" as const } : {}),
+      }]
     })
     if (valid.length) commands.set(id, valid)
   }
@@ -224,7 +243,7 @@ function sameRegistered(left: RegisteredCommand[], right: RegisteredCommand[]) {
   if (left.length !== right.length) return false
   return left.every((command, index) => {
     const other = right[index]
-    return command.name === other.name && command.description === other.description
+    return command.name === other.name && command.description === other.description && command.local === other.local
   })
 }
 
@@ -235,11 +254,15 @@ function sameRegistered(left: RegisteredCommand[], right: RegisteredCommand[]) {
  */
 /** Handled by this plugin rather than forwarded, so it replaces an agent command of the same name. */
 function modeCommand(config: Parameters<typeof agentName>[0]): RegisteredCommand {
-  return { name: MODE_COMMAND, description: `Show or switch the ${agentName(config)} session mode, such as plan or accept edits` }
+  return {
+    name: MODE_COMMAND,
+    description: `Show or switch the ${agentName(config)} session mode, such as plan or accept edits`,
+    local: "mode",
+  }
 }
 
-function forwardable(commands: AcpCommand[], skills: Set<string>) {
-  const seen = new Set<string>([MODE_COMMAND])
+function forwardable(commands: AcpCommand[], skills: Set<string>, excludeMode: boolean) {
+  const seen = new Set<string>(excludeMode ? [MODE_COMMAND] : [])
   const forwarded: RegisteredCommand[] = []
   for (const command of commands) {
     if (seen.has(command.name)) continue

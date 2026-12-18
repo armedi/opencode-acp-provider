@@ -1224,3 +1224,70 @@ test("an agent without modes reports none", async () => {
     await instance.stop()
   }
 })
+
+test("does not save a failed live mode switch for later replacement sessions", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({
+    defaultCwd: dir,
+    maxSessions: 1,
+    agentArgs: ["--modes", "--reject-mode", "plan", "--rpc-log", rpcLog],
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "hello", key: "chat", sessionKey: "chat" })
+    await expect(instance.setSessionMode("fake", "chat", "plan")).rejects.toThrow("mode plan rejected")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
+
+    // Evicting and opening a new session must not replay the rejected mode.
+    await instance.run({ server: "fake", prompt: "evict", key: "other", sessionKey: "other" })
+    const turn = await instance.run({ server: "fake", prompt: "after", key: "chat", sessionKey: "chat" })
+    expect(turn.text).toBe("got:after")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("surfaces failure when applying a deferred mode choice before prompting", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--reject-mode", "plan", "--rpc-log", rpcLog],
+  })
+  try {
+    await instance.initialize()
+    await instance.setSessionMode("fake", "chat", "plan")
+    await expect(
+      instance.run({ server: "fake", prompt: "do not run in default", key: "chat", sessionKey: "chat" }),
+    ).rejects.toThrow("mode plan rejected")
+    const prompts = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/prompt")
+    expect(prompts).toEqual([])
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("records an explicit selection of the already-active mode without a redundant RPC", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({ defaultCwd: dir, maxSessions: 1, agentArgs: ["--modes", "--rpc-log", rpcLog] })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "switch mode to plan", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+
+    const setModes = () => rpcRequests(rpcLog).then((requests) => requests.filter((request) => request.method === "session/set_mode"))
+    await instance.setSessionMode("fake", "chat", "plan")
+    expect(await setModes()).toEqual([])
+
+    // Evicting and opening a new session carries the explicit preference forward.
+    await instance.run({ server: "fake", prompt: "evict", key: "other", sessionKey: "other" })
+    await instance.run({ server: "fake", prompt: "still plan", key: "chat", sessionKey: "chat" })
+    expect((await setModes()).map((request) => request.params?.modeId)).toEqual(["plan"])
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await instance.stop()
+  }
+})
