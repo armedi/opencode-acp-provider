@@ -57,6 +57,26 @@ test("maps ACP context occupancy without mixing turn-wide output or cache totals
     completion_tokens: 0,
     total_tokens: 100,
   })
+  // Separate uncached input + cache reads (Claude style) confirmed by totalTokens.
+  const separate = openAiUsage({ inputTokens: 2, cachedReadTokens: 15_743, outputTokens: 50, totalTokens: 15_795 })
+  expect(separate).toEqual({
+    prompt_tokens: 15_745,
+    completion_tokens: 50,
+    total_tokens: 15_795,
+    prompt_tokens_details: { cached_tokens: 15_743 },
+  })
+  expect(usageOf(separate)).toEqual({
+    inputTokens: { total: 15_745, noCache: 2, cacheRead: 15_743, cacheWrite: undefined },
+    outputTokens: { total: 50, text: 50, reasoning: undefined },
+  })
+  // Inclusive inputTokens (OpenAI style) confirmed by totalTokens stays untouched.
+  expect(openAiUsage({ inputTokens: 90, outputTokens: 30, thoughtTokens: 8, cachedReadTokens: 40, totalTokens: 120 })).toEqual({
+    prompt_tokens: 90,
+    completion_tokens: 30,
+    total_tokens: 120,
+    prompt_tokens_details: { cached_tokens: 40 },
+    completion_tokens_details: { reasoning_tokens: 8 },
+  })
   expect(openAiUsage({ contextSize: 100 })).toBeUndefined()
   expect(openAiUsage(undefined)).toBeUndefined()
 })

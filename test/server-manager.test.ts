@@ -1195,6 +1195,7 @@ test("returns the turn's context occupancy and token usage", async () => {
       outputTokens: 30,
       thoughtTokens: 8,
       cachedReadTokens: 40,
+      totalTokens: 120,
     })
   } finally {
     await instance.stop()

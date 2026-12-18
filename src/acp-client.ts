@@ -38,6 +38,7 @@ export interface AcpTurnUsage {
   thoughtTokens?: number
   cachedReadTokens?: number
   cachedWriteTokens?: number
+  totalTokens?: number
 }
 
 export interface PromptResult {
@@ -60,6 +61,7 @@ export function turnUsage(
     thoughtTokens: tokenCount(spent?.thoughtTokens),
     cachedReadTokens: tokenCount(spent?.cachedReadTokens),
     cachedWriteTokens: tokenCount(spent?.cachedWriteTokens),
+    totalTokens: tokenCount(spent?.totalTokens),
   }
   const known = Object.entries(usage).filter(([, value]) => value !== undefined)
   return known.length ? (Object.fromEntries(known) as AcpTurnUsage) : undefined
