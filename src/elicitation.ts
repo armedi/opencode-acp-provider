@@ -168,6 +168,7 @@ function readField(key: string, schema: Record<string, any>, required: boolean):
     return { ...base, multiple: true, choices, minItems: count(schema.minItems), maxItems: count(schema.maxItems) }
   }
   if (schema.type === "boolean") {
+    if (UNSUPPORTED_KEYWORDS.some((keyword) => schema[keyword] !== undefined)) return undefined
     return { ...base, multiple: false, choices: [{ label: "Yes", value: true }, { label: "No", value: false }] }
   }
   const choices = readChoices(schema)

@@ -440,6 +440,7 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
 class QuestionFormError extends Error {}
 
 const FORM_POLL_MS = 300
+const FORM_CREATE_TIMEOUT_MS = 10_000
 const MAX_FORM_POLL_FAILURES = 10
 /** How long a cancelled question keeps looking for its approval request to close it. */
 const APPROVAL_CLEANUP_MS = 2_000
@@ -503,11 +504,12 @@ async function askViaForm(
   if (signal.aborted) throw aborted()
   let created: Response
   try {
+    // Not tied to `signal`: a cancel while the form is being created must still learn its id to close it.
     created = await fetch(endpoint, {
       method: "POST",
       headers,
       body: JSON.stringify({ title: "Questions", metadata: { kind: "question" }, fields: questionFields(questions) }),
-      signal,
+      signal: AbortSignal.timeout(FORM_CREATE_TIMEOUT_MS),
     })
   } catch (error) {
     // A cancelled request is not an unavailable API: no fallback to the builtin tool.
@@ -515,6 +517,7 @@ async function askViaForm(
     throw new QuestionFormError(errorMessage(error))
   }
   if (!created.ok) {
+    if (signal.aborted) throw aborted()
     const detail = await created.text().catch(() => "")
     throw new QuestionFormError(`form API returned ${created.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`)
   }
@@ -690,7 +693,7 @@ async function closeApproval(ctx: Ctx, sessionKey: string, marker: string, settl
       await permission.reply({ sessionID: sessionKey, requestID: request.id, decision: "once" }).catch(() => {})
       return
     }
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await new Promise((resolve) => setTimeout(resolve, 50).unref?.())
   }
 }
 

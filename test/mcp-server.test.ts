@@ -989,11 +989,16 @@ test("closes only its own pending question approval when the request is cancelle
 
 const oneQuestion = [{ header: "Q", question: "Proceed?", options: [{ label: "Yes", description: "" }] }]
 
-test("a cancel while the form is being created does not fall back to the builtin tool", async () => {
+test("a cancel while the form is being created closes it and does not fall back to the builtin tool", async () => {
   const controller = new AbortController()
+  const deleted: string[] = []
   const forms = Bun.serve({
     port: 0,
-    fetch: async () => {
+    fetch: async (request) => {
+      if (request.method === "DELETE") {
+        deleted.push(new URL(request.url).pathname)
+        return Response.json({ data: {} })
+      }
       controller.abort(new Error("turn cancelled"))
       await new Promise((resolve) => setTimeout(resolve, 100))
       return Response.json({ data: { id: "frm_late" } })
@@ -1020,6 +1025,7 @@ test("a cancel while the form is being created does not fall back to the builtin
     }).catch((e) => e)
     expect(String(error)).toContain("turn cancelled")
     expect(builtinRuns).toBe(0)
+    expect(deleted).toEqual(["/api/session/ses_caller/form/frm_late"])
   } finally {
     forms.stop(true)
   }

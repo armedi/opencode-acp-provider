@@ -187,6 +187,7 @@ describe("readElicitationForm", () => {
     declined({ type: "string", enum: [] })
     declined({ oneOf: [{ type: "string" }, { type: "number" }] })
     declined({ type: "string", const: "ack" })
+    declined({ type: "boolean", const: true })
   })
 
   test("treats `_other` as a companion only for a choice question with a plain text companion", () => {
