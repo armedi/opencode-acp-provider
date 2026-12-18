@@ -313,6 +313,11 @@ export class AcpServerManager {
   private onCommands?: (server: string) => void
   /** Modes picked for a conversation, by `modeKey`. */
   private modeOverrides = new Map<string, string>()
+  /** Mode switches requested while a conversation's ACP session is still opening. */
+  private pendingModeApplies = new Map<
+    string,
+    Array<{ modeId: string; resolve: () => void; reject: (error: unknown) => void }>
+  >()
   private onModels?: (server: string) => void
   private onUnsolicited?: (turn: AcpUnsolicitedTurnInfo) => void
   private unsolicitedTiming?: UnsolicitedTimingOptions
@@ -656,9 +661,7 @@ export class AcpServerManager {
       throw new Error("ACP server manager is stopped")
     }
     try {
-      const override = this.modeOverrides.get(modeKey(pooled.server, pooled.key))
-      if (override) await pooled.client.setMode(session.sessionId, override)
-      else if (state.config.mode) await pooled.client.setMode(session.sessionId, state.config.mode).catch(() => {})
+      await this.applySessionMode(pooled.server, pooled.key, pooled.client, session.sessionId, state.config.mode)
       await this.applyEffort(state, pooled.client, session.sessionId, selection.model, selection.effort)
     } catch (error) {
       lease?.release()
@@ -947,9 +950,6 @@ export class AcpServerManager {
         throw new Error(`ACP server "${input.server}" does not expose an ACP model selector`)
       }
       const model = state.modelConfigID ? requestedModel : undefined
-      // A mode the user picked for this conversation outlives the ACP session it was set on.
-      const modeOverride = input.key ? this.modeOverrides.get(modeKey(input.server, input.key)) : undefined
-      const mode = modeOverride ?? state.config.mode
       const effort = this.requestedEffort(state, input.effort)
       const onPermission = this.permissionHandler(input.server, input.sessionKey)
 
@@ -967,7 +967,7 @@ export class AcpServerManager {
           throw new Error("ACP server manager is stopped")
         }
         try {
-          if (mode) await client.setMode(session.sessionId, mode).catch(() => {})
+          if (state.config.mode) await client.setMode(session.sessionId, state.config.mode).catch(() => {})
           await this.applyEffort(state, client, session.sessionId, model, effort)
           return await client.prompt(session.sessionId, prompt, {
             owner: this,
@@ -1105,8 +1105,7 @@ export class AcpServerManager {
               }
               await this.rememberSession(storeKey, session.sessionId)
             }
-            if (modeOverride) await client.setMode(session.sessionId, modeOverride)
-            else if (mode) await client.setMode(session.sessionId, mode).catch(() => {})
+            await this.applySessionMode(input.server, input.key!, client, session.sessionId, state.config.mode)
             this.recordModes(state, client, session.sessionId)
             // A restored session keeps its old model, so put the requested one back.
             if (reused && model) {
@@ -1114,15 +1113,19 @@ export class AcpServerManager {
             }
             // Set effort after model: changing models can reset it.
             await this.applyEffort(state, client, session.sessionId, model, effort)
+            await this.drainPendingModes(input.server, input.key!, client, session.sessionId)
           } catch (error) {
+            this.rejectPendingModes(input.server, input.key!, error)
             lease?.release()
             if (session) await client.closeSession(session.sessionId, this).catch(() => {})
             throw error
           }
           if (this.disposed) {
+            const stopped = new Error("ACP server manager is stopped")
+            this.rejectPendingModes(input.server, input.key!, stopped)
             await client.closeSession(session.sessionId, this).catch(() => {})
             lease?.release()
-            throw new Error("ACP server manager is stopped")
+            throw stopped
           }
           const created: PooledSession = {
             server: input.server,
@@ -1147,6 +1150,7 @@ export class AcpServerManager {
             pendingContinuations: new Map(),
           }
           this.pools.set(poolKey, created)
+          if (this.negotiating.get(poolKey) === negotiating) this.negotiating.delete(poolKey)
           this.log(
             "debug",
             `opened ACP session ${session.sessionId} for key ${input.key!.slice(0, 24)} in ${Date.now() - sessionStartedAt}ms`,
@@ -1263,12 +1267,90 @@ export class AcpServerManager {
     return { ...(current ? { currentModeId: current } : {}), availableModes: [...state.modes.availableModes] }
   }
 
+  private hasNegotiating(server: string, key: string) {
+    const prefix = `${server}\u0000${key}\u0000`
+    for (const poolKey of this.negotiating.keys()) {
+      if (poolKey.startsWith(prefix)) return true
+    }
+    return false
+  }
+
+  private async applySessionMode(
+    server: string,
+    key: string,
+    client: AcpClient,
+    sessionId: string,
+    configMode?: string,
+  ) {
+    const k = modeKey(server, key)
+    const override = this.modeOverrides.get(k)
+    if (override) {
+      if (clientModes(client, sessionId)?.currentModeId !== override) {
+        try {
+          await client.setMode(sessionId, override)
+        } catch (error) {
+          // Clear a rejected deferred override so subsequent turns recover instead of failing repeatedly.
+          if (this.modeOverrides.get(k) === override) this.modeOverrides.delete(k)
+          throw error
+        }
+      }
+      return
+    }
+    if (configMode) await client.setMode(sessionId, configMode).catch(() => {})
+  }
+
+  private async drainPendingModes(server: string, key: string, client: AcpClient, sessionId: string) {
+    const k = modeKey(server, key)
+    while (true) {
+      const queue = this.pendingModeApplies.get(k)
+      if (!queue?.length) {
+        this.pendingModeApplies.delete(k)
+        return
+      }
+      const next = queue.shift()!
+      try {
+        if (clientModes(client, sessionId)?.currentModeId !== next.modeId) {
+          await client.setMode(sessionId, next.modeId)
+        }
+        this.modeOverrides.set(k, next.modeId)
+        next.resolve()
+      } catch (error) {
+        next.reject(error)
+      }
+    }
+  }
+
+  private rejectPendingModes(server: string, key: string, error: unknown) {
+    const k = modeKey(server, key)
+    const queue = this.pendingModeApplies.get(k)
+    if (!queue) return
+    this.pendingModeApplies.delete(k)
+    for (const entry of queue) entry.reject(error)
+  }
+
   /** Switch a conversation's mode now, and use it for any ACP session it opens later. */
   async setSessionMode(server: string, key: string, modeId: string): Promise<AcpSessionModes | undefined> {
-    if (!this.get(server)) throw new Error(`Unknown ACP server: ${server}`)
+    const state = this.get(server)
+    if (!state) throw new Error(`Unknown ACP server: ${server}`)
     const known = this.sessionModes(server, key)?.availableModes
-    if (known && !known.some((mode) => mode.id === modeId)) {
+    if (!known?.length) {
+      throw new Error(`${agentName(state.config)} has not reported any session modes yet.`)
+    }
+    if (!known.some((mode) => mode.id === modeId)) {
       throw new Error(`${server} has no mode "${modeId}"; available: ${known.map((mode) => mode.id).join(", ")}`)
+    }
+    if (this.hasNegotiating(server, key)) {
+      const k = modeKey(server, key)
+      const wait = new Promise<void>((resolve, reject) => {
+        const queue = this.pendingModeApplies.get(k) ?? []
+        queue.push({ modeId, resolve, reject })
+        this.pendingModeApplies.set(k, queue)
+      })
+      const live = this.pooledFor(server, key).filter(
+        (pooled) => clientModes(pooled.client, pooled.sessionId)?.currentModeId !== modeId,
+      )
+      await Promise.all([wait, ...live.map((pooled) => pooled.client.setMode(pooled.sessionId, modeId))])
+      return this.sessionModes(server, key)
     }
     const live = this.pooledFor(server, key).filter(
       (pooled) => clientModes(pooled.client, pooled.sessionId)?.currentModeId !== modeId,
@@ -1681,6 +1763,11 @@ export class AcpServerManager {
     this.sweeper = undefined
     this.preparing.clear()
     this.negotiating.clear()
+    const stopped = new Error("ACP server manager is stopped")
+    for (const queue of this.pendingModeApplies.values()) {
+      for (const entry of queue) entry.reject(stopped)
+    }
+    this.pendingModeApplies.clear()
     for (const server of this.catalogs.keys()) this.forgetCatalog(server)
     const pools = [...this.pools.values()]
     this.pools.clear()

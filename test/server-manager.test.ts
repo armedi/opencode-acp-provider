@@ -1249,7 +1249,7 @@ test("does not save a failed live mode switch for later replacement sessions", a
   }
 })
 
-test("surfaces failure when applying a deferred mode choice before prompting", async () => {
+test("surfaces failure when applying a deferred mode choice before prompting, and recovers on the next turn", async () => {
   const dir = await cwd()
   const rpcLog = join(dir, "rpc.jsonl")
   const { instance } = manager({
@@ -1262,8 +1262,51 @@ test("surfaces failure when applying a deferred mode choice before prompting", a
     await expect(
       instance.run({ server: "fake", prompt: "do not run in default", key: "chat", sessionKey: "chat" }),
     ).rejects.toThrow("mode plan rejected")
-    const prompts = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/prompt")
-    expect(prompts).toEqual([])
+    const promptsBefore = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/prompt")
+    expect(promptsBefore).toEqual([])
+
+    // The rejected deferred override is cleared so the next prompt can proceed.
+    const next = await instance.run({ server: "fake", prompt: "recovered", key: "chat", sessionKey: "chat" })
+    expect(next.text).toBe("got:recovered")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("rejects setSessionMode when the agent has not reported any session modes", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    await expect(instance.setSessionMode("fake", "chat", "plan")).rejects.toThrow("has not reported any session modes yet")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("applies a mode switch requested while the ACP session is still opening before the first prompt", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-new-session", "120", "--rpc-log", rpcLog],
+  })
+  try {
+    await instance.initialize()
+    const turnPromise = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(30)
+    const modePromise = instance.setSessionMode("fake", "chat", "plan")
+    const [turn, modes] = await Promise.all([turnPromise, modePromise])
+    expect(turn.text).toBe("got:first")
+    expect(modes?.currentModeId).toBe("plan")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+
+    const methods = (await rpcRequests(rpcLog)).map((request) => request.method)
+    const setModeIdx = methods.indexOf("session/set_mode")
+    const promptIdx = methods.indexOf("session/prompt")
+    expect(setModeIdx).toBeGreaterThan(-1)
+    expect(setModeIdx).toBeLessThan(promptIdx)
   } finally {
     await instance.stop()
   }
