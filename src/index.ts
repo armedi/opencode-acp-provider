@@ -290,6 +290,9 @@ export default Plugin.define({
     manager = new AcpServerManager({
       onSessionState: (server, key) => {
         if (disposed || !stateRpc) return
+        // The state as of this change: a short turn can finish before the checks below, and reading it
+        // afterwards would report its start and end both as idle.
+        const snapshot = describeState(key, server)
         // Chained per conversation so events keep their order across the async checks below.
         const previous = stateEmits.get(key) ?? Promise.resolve()
         const next = previous.then(async () => {
@@ -299,12 +302,13 @@ export default Plugin.define({
           const providerID = session?.model?.providerID
           if (session && (!providerID || serverForProvider.get(providerID) !== server)) return
           // Before the conversation reconnects, its mode is the stored choice.
-          await manager.loadSessionModes(server, key).catch(() => undefined)
+          if (!snapshot.connected) {
+            const modes = await manager.loadSessionModes(server, key).catch(() => undefined)
+            if (modes) snapshot.modes = modes
+          }
           const rpc = stateRpc
           if (disposed || !rpc) return
-          await rpc.events
-            .emit("stateChanged", describeState(key, server) as unknown as Readonly<Record<string, unknown>>)
-            .catch(() => {})
+          await rpc.events.emit("stateChanged", snapshot as unknown as Readonly<Record<string, unknown>>).catch(() => {})
         })
         stateEmits.set(key, next)
         void next.finally(() => {
