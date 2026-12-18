@@ -568,6 +568,7 @@ function handle(message) {
       }
       if (text === "/compact") {
         update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Compacted ${sessionId}.` } })
+        update(sessionId, { sessionUpdate: "usage_update", used: 3, size: 200 })
         return send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
       }
       if (/\bdirectories\b/i.test(text)) {
