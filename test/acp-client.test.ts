@@ -8,13 +8,20 @@ import { AcpClient, AcpError, isAcpError } from "../src/acp-client.ts"
 const agent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url))
 
 function client(
-  options: { promptTimeoutMs?: number; requestTimeoutMs?: number; agentArgs?: string[]; autoApprove?: boolean } = {},
+  options: {
+    promptTimeoutMs?: number
+    requestTimeoutMs?: number
+    agentArgs?: string[]
+    autoApprove?: boolean
+    elicitation?: boolean
+  } = {},
 ) {
   return new AcpClient({
     command: process.execPath,
     args: [agent, ...(options.agentArgs ?? [])],
     cwd: tmpdir(),
     autoApprove: options.autoApprove ?? true,
+    elicitation: options.elicitation,
     promptTimeoutMs: options.promptTimeoutMs,
     requestTimeoutMs: options.requestTimeoutMs,
   })
@@ -91,6 +98,92 @@ test("shows the tool call's text content in the permission prompt", async () => 
     })
     expect(result.text).toBe("permission:allow_once")
     expect(seen).toEqual(["ls -la"])
+  } finally {
+    await acp.stop()
+  }
+})
+
+test("does not advertise elicitation unless asked to", async () => {
+  const acp = client()
+  try {
+    const session = await acp.newSession(tmpdir())
+    const result = await acp.prompt(session.sessionId, "elicit")
+    expect(result.text).toBe("elicit:unsupported")
+  } finally {
+    await acp.stop()
+  }
+})
+
+test("answers a form elicitation through the session's handler", async () => {
+  const acp = client({ elicitation: true })
+  const seen: Array<{ message?: string; toolCallId?: string }> = []
+  const changes: Array<1 | -1> = []
+  try {
+    const session = await acp.newSession(tmpdir(), {
+      requestElicitation: async (request) => {
+        seen.push({ message: request.message, toolCallId: request.toolCallId })
+        return { action: "accept", content: { q1: "2", q2: ["1", "3"] } }
+      },
+      onPermissionChange: (delta) => changes.push(delta),
+    })
+    const result = await acp.prompt(session.sessionId, "elicit")
+    expect(result.text).toBe('elicit:{"action":"accept","content":{"q1":"2","q2":["1","3"]}}')
+    expect(seen).toEqual([{ message: "The agent has 2 questions.", toolCallId: "call-ask" }])
+    expect(changes).toEqual([1, -1])
+  } finally {
+    await acp.stop()
+  }
+})
+
+test("declines an elicitation for a session without a handler", async () => {
+  const acp = client({ elicitation: true })
+  try {
+    const session = await acp.newSession(tmpdir())
+    const result = await acp.prompt(session.sessionId, "elicit")
+    expect(result.text).toBe('elicit:{"action":"decline"}')
+  } finally {
+    await acp.stop()
+  }
+})
+
+test("cancels an open elicitation when the turn is interrupted", async () => {
+  const acp = client({ elicitation: true })
+  const controller = new AbortController()
+  let aborted = false
+  try {
+    const session = await acp.newSession(tmpdir(), {
+      requestElicitation: (_request, signal) =>
+        new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            aborted = true
+            resolve({ action: "cancel" })
+          })
+          controller.abort()
+        }),
+    })
+    const result = await acp.prompt(session.sessionId, "elicit", { signal: controller.signal })
+    expect(aborted).toBe(true)
+    expect(result.text).toBe('elicit:{"action":"cancel"}')
+  } finally {
+    await acp.stop()
+  }
+})
+
+test("cancels an open elicitation when the agent ends its turn without waiting", async () => {
+  const acp = client({ elicitation: true })
+  let aborted = false
+  try {
+    const session = await acp.newSession(tmpdir(), {
+      requestElicitation: (_request, signal) =>
+        new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            aborted = true
+            resolve({ action: "cancel" })
+          })
+        }),
+    })
+    await acp.prompt(session.sessionId, "elicit-and-leave")
+    expect(aborted).toBe(true)
   } finally {
     await acp.stop()
   }

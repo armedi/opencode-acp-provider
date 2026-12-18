@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { Schema } from "effect"
-import { createMcpServer, bridgeCommand, parseModelRef } from "../src/mcp-server.ts"
+import { answerElicitation, QuestionDeniedError } from "../src/elicitation.ts"
+import { askQuestions, createMcpServer, bridgeCommand, parseModelRef } from "../src/mcp-server.ts"
 
 function context(overrides: Record<string, any> = {}) {
   return {
@@ -713,6 +714,7 @@ test("asks questions through the local form API when a service is available", as
         location: { directory: "/tmp/test-project" },
       }),
     },
+    permission: { assert: async () => {} },
     tool: {
       list: async () => [
         {
@@ -785,6 +787,7 @@ test("falls back to the builtin question tool when the form API is unavailable",
         location: { directory: "/tmp/test-project" },
       }),
     },
+    permission: { assert: async () => {} },
     tool: {
       list: async () => [
         {
@@ -830,6 +833,332 @@ test("falls back to the builtin question tool when the form API is unavailable",
   } finally {
     lease.release()
     await server.close()
+    forms.stop(true)
+  }
+})
+
+test("askQuestions returns answers from the form API or the builtin question tool", async () => {
+  const forms = Bun.serve({
+    port: 0,
+    fetch: async (request) => {
+      const url = new URL(request.url)
+      if (request.method === "POST") return Response.json({ data: { id: "frm_ask" } })
+      if (url.pathname.endsWith("/frm_ask")) {
+        return Response.json({ data: { state: { status: "answered", answer: { q0: "Red", q1: ["Apple", "Kiwi"] } } } })
+      }
+      return new Response("not found", { status: 404 })
+    },
+  })
+  const questions = [
+    { header: "Question 1", question: "Which color?", options: [{ label: "Red", description: "" }] },
+    { header: "Question 2", question: "Which fruits?", options: [{ label: "Apple", description: "" }], multiple: true },
+  ]
+  const builtinCalls: unknown[] = []
+  const ctx = context({
+    permission: { assert: async () => {} },
+    tool: {
+      list: async () => [
+        {
+          name: "question",
+          execute: async (args: unknown) => {
+            builtinCalls.push(args)
+            return { output: { answers: [["Blue"], []] } }
+          },
+        },
+      ],
+    },
+  })
+  const signal = new AbortController().signal
+  try {
+    const viaForm = await askQuestions(ctx, "ses_caller", questions, signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    })
+    expect(viaForm).toEqual([["Red"], ["Apple", "Kiwi"]])
+    expect(builtinCalls).toEqual([])
+
+    const viaBuiltin = await askQuestions(ctx, "ses_caller", questions, signal)
+    expect(viaBuiltin).toEqual([["Blue"], []])
+    expect(builtinCalls).toEqual([{ questions }])
+
+    const noTool = context()
+    await expect(askQuestions(noTool, "ses_caller", questions, signal)).rejects.toThrow("question tool is not available")
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("does not open a form when the session denies the question permission", async () => {
+  let requests = 0
+  const forms = Bun.serve({
+    port: 0,
+    fetch: () => {
+      requests += 1
+      return Response.json({ data: { id: "frm_denied" } })
+    },
+  })
+  const asserted: any[] = []
+  let builtinRuns = 0
+  const ctx = context({
+    permission: {
+      assert: async (input: any) => {
+        asserted.push(input)
+        throw new Error("question is denied")
+      },
+    },
+    tool: {
+      list: async () => [
+        {
+          name: "question",
+          execute: async () => {
+            builtinRuns += 1
+            return { output: { answers: [["Yes"]] } }
+          },
+        },
+      ],
+    },
+  })
+  const questions = [{ header: "Q", question: "Proceed?", options: [{ label: "Yes", description: "" }] }]
+  const localService = { url: `http://127.0.0.1:${forms.port}`, password: "secret" }
+  try {
+    const error = await askQuestions(ctx, "ses_caller", questions, new AbortController().signal, { localService }).catch((e) => e)
+    expect(error).toBeInstanceOf(QuestionDeniedError)
+    expect(error.message).toBe("Permission denied: question: question is denied")
+    expect(asserted).toEqual([
+      { sessionID: "ses_caller", action: "question", resources: ["*"], metadata: { acpQuestion: expect.any(String) } },
+    ])
+
+    const elicited = await answerElicitation(
+      { mode: "form", requestedSchema: { properties: { ok: { type: "boolean", title: "Proceed?" } } } },
+      (asked, signal) => askQuestions(ctx, "ses_caller", asked, signal, { localService }),
+      new AbortController().signal,
+    )
+    expect(elicited).toEqual({ action: "decline" })
+    expect(requests).toBe(0)
+    expect(builtinRuns).toBe(0)
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("closes only its own pending question approval when the request is cancelled", async () => {
+  let posted = 0
+  const forms = Bun.serve({
+    port: 0,
+    fetch: () => {
+      posted += 1
+      return Response.json({ data: { id: "frm_never" } })
+    },
+  })
+  const pending: any[] = [{ id: "per_tool", sessionID: "ses_caller", action: "acp_tool", reject: () => {} }]
+  const replies: any[] = []
+  const ctx = context({
+    permission: {
+      assert: (input: any) =>
+        new Promise<void>((_, reject) => {
+          pending.push({ id: "per_1", sessionID: input.sessionID, metadata: input.metadata, resolve: () => {}, reject })
+        }),
+      list: async () => pending.map(({ reject, resolve, ...request }) => request),
+      reply: async (input: any) => {
+        replies.push(input)
+        const index = pending.findIndex((request) => request.id === input.requestID)
+        if (index >= 0) pending.splice(index, 1)
+      },
+    },
+  })
+  const controller = new AbortController()
+  try {
+    const asking = askQuestions(
+      ctx,
+      "ses_caller",
+      [{ header: "Q", question: "Proceed?", options: [{ label: "Yes", description: "" }] }],
+      controller.signal,
+      { localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" } },
+    ).catch((error) => error)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(pending).toHaveLength(2)
+    controller.abort(new Error("turn cancelled"))
+    expect(String(await asking)).toContain("turn cancelled")
+    // `once` closes this request alone; OpenCode would cascade a `reject` to the unrelated tool approval.
+    expect(replies).toEqual([{ sessionID: "ses_caller", requestID: "per_1", decision: "once" }])
+    expect(pending.map((request) => request.id)).toEqual(["per_tool"])
+    expect(posted).toBe(0)
+  } finally {
+    forms.stop(true)
+  }
+})
+
+const oneQuestion = [{ header: "Q", question: "Proceed?", options: [{ label: "Yes", description: "" }] }]
+
+test("a cancel while the form is being created closes it and does not fall back to the builtin tool", async () => {
+  const controller = new AbortController()
+  const deleted: string[] = []
+  const forms = Bun.serve({
+    port: 0,
+    fetch: async (request) => {
+      if (request.method === "DELETE") {
+        deleted.push(new URL(request.url).pathname)
+        return Response.json({ data: {} })
+      }
+      controller.abort(new Error("turn cancelled"))
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      return Response.json({ data: { id: "frm_late" } })
+    },
+  })
+  let builtinRuns = 0
+  const ctx = context({
+    permission: { assert: async () => {} },
+    tool: {
+      list: async () => [
+        {
+          name: "question",
+          execute: async () => {
+            builtinRuns += 1
+            return { output: { answers: [["Yes"]] } }
+          },
+        },
+      ],
+    },
+  })
+  try {
+    const error = await askQuestions(ctx, "ses_caller", oneQuestion, controller.signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    }).catch((e) => e)
+    expect(String(error)).toContain("turn cancelled")
+    expect(builtinRuns).toBe(0)
+    expect(deleted).toEqual(["/api/session/ses_caller/form/frm_late"])
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("keeps the form open through a failed poll and does not cancel a form that closed itself", async () => {
+  let polls = 0
+  let deletes = 0
+  const forms = Bun.serve({
+    port: 0,
+    fetch: (request) => {
+      if (request.method === "POST") return Response.json({ data: { id: "frm_flaky" } })
+      if (request.method === "DELETE") {
+        deletes += 1
+        return Response.json({ data: {} })
+      }
+      polls += 1
+      if (polls === 1) return new Response("busy", { status: 503 })
+      return Response.json({ data: { state: { status: "cancelled", message: "dismissed" } } })
+    },
+  })
+  const ctx = context({ permission: { assert: async () => {} } })
+  try {
+    const error = await askQuestions(ctx, "ses_caller", oneQuestion, new AbortController().signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    }).catch((e) => e)
+    expect(String(error)).toContain("dismissed")
+    expect(polls).toBe(2)
+    expect(deletes).toBe(0)
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("closes an approval that is registered only after the cancel", async () => {
+  const forms = Bun.serve({ port: 0, fetch: () => Response.json({ data: { id: "frm_never" } }) })
+  const pending: any[] = []
+  const replies: any[] = []
+  const controller = new AbortController()
+  const ctx = context({
+    permission: {
+      assert: (input: any) =>
+        new Promise<void>((resolve) => {
+          // OpenCode registers the request a moment after the call.
+          setTimeout(() => pending.push({ id: "per_late", sessionID: input.sessionID, metadata: input.metadata, resolve }), 100)
+        }),
+      list: async () => pending.map(({ resolve, ...request }) => request),
+      reply: async (input: any) => {
+        replies.push(input)
+        pending.find((request) => request.id === input.requestID)?.resolve()
+      },
+    },
+  })
+  try {
+    const asking = askQuestions(ctx, "ses_caller", oneQuestion, controller.signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    }).catch((e) => e)
+    // Cancel after the approval was requested but before OpenCode registered it.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    controller.abort(new Error("turn cancelled"))
+    expect(String(await asking)).toContain("turn cancelled")
+    expect(replies).toEqual([{ sessionID: "ses_caller", requestID: "per_late", decision: "once" }])
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("an approved request skips the permission check when asked again", async () => {
+  const forms = Bun.serve({
+    port: 0,
+    fetch: (request) =>
+      request.method === "POST"
+        ? Response.json({ data: { id: "frm_again" } })
+        : Response.json({ data: { state: { status: "answered", answer: { q0: "Yes" } } } }),
+  })
+  let asserts = 0
+  const ctx = context({
+    permission: {
+      assert: async () => {
+        asserts += 1
+      },
+    },
+  })
+  try {
+    const localService = { url: `http://127.0.0.1:${forms.port}`, password: "secret" }
+    const signal = new AbortController().signal
+    await askQuestions(ctx, "ses_caller", oneQuestion, signal, { localService })
+    await askQuestions(ctx, "ses_caller", oneQuestion, signal, { localService, approved: true })
+    expect(asserts).toBe(1)
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("closes the form it asked for when the creation response is lost, before falling back", async () => {
+  let requestedId = ""
+  const deleted: string[] = []
+  const forms = Bun.serve({
+    port: 0,
+    fetch: async (request) => {
+      if (request.method === "POST") {
+        requestedId = ((await request.json()) as any).id
+        // The form exists, but the response carries no id, as when it is cut off.
+        return Response.json({ data: {} })
+      }
+      if (request.method === "DELETE") deleted.push(new URL(request.url).pathname)
+      return Response.json({ data: {} })
+    },
+  })
+  let builtinRuns = 0
+  const ctx = context({
+    permission: { assert: async () => {} },
+    tool: {
+      list: async () => [
+        {
+          name: "question",
+          execute: async () => {
+            builtinRuns += 1
+            return { output: { answers: [["Yes"]] } }
+          },
+        },
+      ],
+    },
+  })
+  try {
+    const answers = await askQuestions(ctx, "ses_caller", oneQuestion, new AbortController().signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    })
+    expect(requestedId).toMatch(/^frm_/)
+    expect(deleted).toEqual([`/api/session/ses_caller/form/${requestedId}`])
+    expect(builtinRuns).toBe(1)
+    expect(answers).toEqual([["Yes"]])
+  } finally {
     forms.stop(true)
   }
 })

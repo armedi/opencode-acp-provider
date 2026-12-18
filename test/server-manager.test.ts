@@ -169,6 +169,42 @@ test("switching MCP scope opens a fresh ACP conversation with the right catalog"
   }
 })
 
+test("routes an agent's form elicitation to the OpenCode session that prompted it", async () => {
+  const asked: Array<{ server: string; sessionKey: string; message?: string }> = []
+  const create = (elicitation?: boolean) =>
+    new AcpServerManager({
+      servers: [{ id: "fake", command: [process.execPath, agent], autoApprove: true, elicitation }],
+      defaultCwd: tmpdir(),
+      agents: agentPool(),
+      requestElicitation: async ({ server, sessionKey, request }) => {
+        asked.push({ server, sessionKey, message: request.message })
+        return { action: "accept", content: { q1: "1" } }
+      },
+    })
+
+  const enabled = create()
+  try {
+    const result = await enabled.run({ server: "fake", prompt: "elicit", key: "ses_ask", sessionKey: "ses_ask" })
+    expect(result.text).toBe('elicit:{"action":"accept","content":{"q1":"1"}}')
+    const oneShot = await enabled.run({ server: "fake", prompt: "elicit", sessionKey: "ses_once" })
+    expect(oneShot.text).toBe('elicit:{"action":"accept","content":{"q1":"1"}}')
+    expect(asked).toEqual([
+      { server: "fake", sessionKey: "ses_ask", message: "The agent has 2 questions." },
+      { server: "fake", sessionKey: "ses_once", message: "The agent has 2 questions." },
+    ])
+  } finally {
+    await enabled.stop()
+  }
+
+  const disabled = create(false)
+  try {
+    const result = await disabled.run({ server: "fake", prompt: "elicit", key: "ses_off", sessionKey: "ses_off" })
+    expect(result.text).toBe("elicit:unsupported")
+  } finally {
+    await disabled.stop()
+  }
+})
+
 test("discovers models and reuses a pooled session", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir })

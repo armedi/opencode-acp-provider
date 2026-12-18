@@ -16,7 +16,8 @@ import { sharedAgentPool } from "./agent-pool.ts"
 import { createShim } from "./shim.ts"
 import { boundedMessages, historyLimits, recentConversation, textOf } from "./prompt.ts"
 import { createAcpLanguageModel } from "./language-model.ts"
-import { createMcpServer } from "./mcp-server.ts"
+import { askQuestions, createMcpServer } from "./mcp-server.ts"
+import { answerElicitation } from "./elicitation.ts"
 import { createBackgroundHold } from "./background-hold.ts"
 import { createSteering, type LocalService } from "./steering.ts"
 import { createSkillMirror } from "./skills.ts"
@@ -311,6 +312,25 @@ export default Plugin.define({
           },
         })
         return true
+      },
+      requestElicitation: async ({ server, sessionKey, request, signal }) => {
+        // Asking again after an invalid answer is the same question; do not ask for approval again.
+        let approved = false
+        const result = await answerElicitation(
+          request,
+          async (questions, abort) => {
+            const answers = await askQuestions(ctx, sessionKey, questions, abort, {
+              localService: () => readLocalService(),
+              log,
+              approved,
+            })
+            approved = true
+            return answers
+          },
+          signal,
+        )
+        log("debug", `ACP elicitation from ${server} for ${sessionKey}: ${result.action}`)
+        return result
       },
     })
 

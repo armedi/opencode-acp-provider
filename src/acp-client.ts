@@ -83,6 +83,27 @@ export interface PermissionRequestInfo {
 
 export type PermissionHandler = (request: PermissionRequestInfo) => Promise<boolean>
 
+/** An `elicitation/create` form request, e.g. Antigravity's `ask_question`. */
+export interface AcpElicitationRequest {
+  sessionId?: string
+  toolCallId?: string
+  mode?: string
+  message?: string
+  requestedSchema?: unknown
+  [key: string]: unknown
+}
+
+export type AcpElicitationResponse =
+  | { action: "accept"; content: Record<string, unknown> }
+  | { action: "decline" }
+  | { action: "cancel" }
+
+/** The signal aborts when the turn is cancelled or the session goes away. */
+export type ElicitationHandler = (
+  request: AcpElicitationRequest,
+  signal: AbortSignal,
+) => Promise<AcpElicitationResponse>
+
 interface AgentHandshake {
   protocolVersion: number
   agentInfo: unknown
@@ -155,6 +176,12 @@ export interface AcpClientOptions {
    * agent encodes as permission requests are declined instead. Defaults to true.
    */
   autoApprove?: boolean
+  /**
+   * Advertise form elicitation, so agents send questions as `elicitation/create`
+   * instead of handling them on their own. Sessions without an elicitation
+   * handler decline them. Defaults to false.
+   */
+  elicitation?: boolean
   /** Timeout for handshake and control calls. Defaults to 15s; 0 disables. */
   requestTimeoutMs?: number
   /** Timeout for one prompt turn. Defaults to 30 minutes; 0 disables. */
@@ -204,6 +231,12 @@ interface SessionState {
   requestPermission?: PermissionHandler
   defaultRequestPermission?: PermissionHandler
   onPermissionChange?: (delta: 1 | -1) => void
+  requestElicitation?: ElicitationHandler
+  /**
+   * Open elicitations, with the turn each arrived in; aborted when that turn ends or is cancelled, or the
+   * session ends. One that arrived outside a turn lasts until it is answered or the session ends.
+   */
+  elicitations: Map<AbortController, Promise<unknown> | undefined>
   /** Called when this session's command list is advertised. */
   onCommands?: (commands: AcpCommand[]) => void
 }
@@ -368,6 +401,7 @@ export class AcpClient {
             // command the agent sent to the background is told apart from a
             // finished one: claude-agent-acp reports both as `completed`.
             _meta: { terminal_output_delta: true },
+            ...(this.options.elicitation ? { elicitation: { form: {} } } : {}),
           },
           clientInfo: { name: "opencode", version: "2" },
         },
@@ -402,6 +436,7 @@ export class AcpClient {
     this.handshake = undefined
     this.buffer = ""
     this.stderrBuffer = ""
+    for (const session of this.sessions.values()) this.abortElicitations(session)
     this.sessions.clear()
     this.commands.clear()
     for (const finish of [...this.commandWaiters.values()]) finish(undefined)
@@ -569,6 +604,12 @@ export class AcpClient {
         return
       }
 
+      if (method === "elicitation/create") {
+        const result = await this.answerElicitation(message.params ?? {})
+        this.reply(message.id!, result, undefined, undefined, child)
+        return
+      }
+
       if (method === "fs/read_text_file") {
         const content = await this.readTextFile(message.params ?? {})
         this.reply(message.id!, { content }, undefined, undefined, child)
@@ -587,6 +628,36 @@ export class AcpClient {
       const text = errorMessage(error)
       const code = isAcpError(error) ? error.code : -32603
       this.reply(message.id!, undefined, code, text, child)
+    }
+  }
+
+  private async answerElicitation(params: AcpElicitationRequest): Promise<AcpElicitationResponse> {
+    const session = typeof params.sessionId === "string" ? this.sessions.get(params.sessionId) : undefined
+    const handler = session?.requestElicitation
+    if (!session || !handler) {
+      this.log("debug", `declining ACP elicitation without a handler: ${params.message ?? ""}`)
+      return { action: "decline" }
+    }
+    const controller = new AbortController()
+    session.elicitations.set(controller, session.turn)
+    session.onPermissionChange?.(1)
+    try {
+      return await handler(params, controller.signal)
+    } catch (error) {
+      this.log("warn", `ACP elicitation failed; cancelling: ${errorMessage(error)}`)
+      return { action: "cancel" }
+    } finally {
+      session.elicitations.delete(controller)
+      session.onPermissionChange?.(-1)
+    }
+  }
+
+  private abortElicitations(session: SessionState | undefined, turn?: Promise<unknown>) {
+    if (!session) return
+    for (const [controller, from] of session.elicitations) {
+      if (turn !== undefined && from !== turn) continue
+      controller.abort()
+      session.elicitations.delete(controller)
     }
   }
 
@@ -712,6 +783,8 @@ export class AcpClient {
       requestPermission?: PermissionHandler
       /** Notifies listeners when an unsolicited permission prompt starts (`1`) or settles (`-1`). */
       onPermissionChange?: (delta: 1 | -1) => void
+      /** Answers the agent's form elicitations; without it they are declined. */
+      requestElicitation?: ElicitationHandler
     } = {},
   ) {
     await this.start()
@@ -742,6 +815,8 @@ export class AcpClient {
       onUnsolicitedUpdate: options.onUnsolicitedUpdate,
       defaultRequestPermission: options.requestPermission,
       onPermissionChange: options.onPermissionChange,
+      requestElicitation: options.requestElicitation,
+      elicitations: new Map(),
     })
     // The notification can arrive before the response that names the session.
     const advertised = this.commands.get(sessionId)
@@ -798,6 +873,8 @@ export class AcpClient {
       requestPermission?: PermissionHandler
       /** Notifies listeners when an unsolicited permission prompt starts (`1`) or settles (`-1`). */
       onPermissionChange?: (delta: 1 | -1) => void
+      /** Answers the agent's form elicitations; without it they are declined. */
+      requestElicitation?: ElicitationHandler
     },
   ): Promise<"resumed" | "loaded" | undefined> {
     // Restores of one session run one at a time, so a takeover cannot interleave
@@ -828,6 +905,7 @@ export class AcpClient {
       onUnsolicitedUpdate?: (update: SessionUpdate) => void
       requestPermission?: PermissionHandler
       onPermissionChange?: (delta: 1 | -1) => void
+      requestElicitation?: ElicitationHandler
     },
   ): Promise<"resumed" | "loaded" | undefined> {
     const capabilities = (await this.start()).agentCapabilities
@@ -863,6 +941,8 @@ export class AcpClient {
       onUnsolicitedUpdate: options.onUnsolicitedUpdate,
       defaultRequestPermission: options.requestPermission,
       onPermissionChange: options.onPermissionChange,
+      requestElicitation: options.requestElicitation,
+      elicitations: new Map(),
     })
     // The notification can arrive before the response that names the session.
     const advertised = this.commands.get(sessionId)
@@ -1001,6 +1081,8 @@ export class AcpClient {
       }
       return { stopReason: result?.stopReason ?? "end_turn", text }
     } finally {
+      // The agent may end its turn without waiting for an answer; the question then has nobody to read it.
+      this.abortElicitations(session, turn)
       if (session.turn === turn) session.turn = undefined
       const current = this.sessions.get(sessionId)
       if (current?.onUpdate === onUpdate) {
@@ -1012,7 +1094,9 @@ export class AcpClient {
 
   /** Ask the agent to end the running turn; `session/prompt` then resolves with `cancelled`. */
   cancelTurn(sessionId: string, owner?: object) {
-    if (!this.matchesOwner(this.sessions.get(sessionId), owner)) return
+    const session = this.sessions.get(sessionId)
+    if (!this.matchesOwner(session, owner)) return
+    this.abortElicitations(session)
     try {
       this.notify("session/cancel", { sessionId })
     } catch {
@@ -1050,7 +1134,9 @@ export class AcpClient {
   }
 
   async closeSession(sessionId: string, owner?: object) {
-    if (!this.matchesOwner(this.sessions.get(sessionId), owner)) return
+    const session = this.sessions.get(sessionId)
+    if (!this.matchesOwner(session, owner)) return
+    this.abortElicitations(session)
     this.sessions.delete(sessionId)
     this.commands.delete(sessionId)
     this.commandWaiters.delete(sessionId)
@@ -1073,6 +1159,7 @@ export class AcpClient {
     this.closed = true
     this.started = undefined
     this.handshake = undefined
+    for (const session of this.sessions.values()) this.abortElicitations(session)
     this.sessions.clear()
     this.buffer = ""
     this.stderrBuffer = ""

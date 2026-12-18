@@ -552,12 +552,44 @@ describe("Antigravity tool mapping", () => {
     expect(state.input).toEqual({ questions })
   })
 
+  test("maps ask_question to a question card in OpenCode's question shape", () => {
+    const state = mapped(
+      antigravity("ask_question", {
+        questions: [
+          { question: "Which color?", options: ["Red", "Blue"], is_multi_select: false },
+          { question: "Which fruits?", options: ["Apple", "Banana"], is_multi_select: true },
+        ],
+      }),
+    )
+    expect(state.name).toBe("question")
+    expect(state.input).toEqual({
+      questions: [
+        {
+          question: "Which color?",
+          header: "Question 1",
+          options: [
+            { label: "Red", description: "" },
+            { label: "Blue", description: "" },
+          ],
+        },
+        {
+          question: "Which fruits?",
+          header: "Question 2",
+          options: [
+            { label: "Apple", description: "" },
+            { label: "Banana", description: "" },
+          ],
+          multiple: true,
+        },
+      ],
+    })
+  })
+
   test("keeps other Antigravity tools as exact generic cards", () => {
     const cases: Array<[string, Record<string, unknown>]> = [
       ["mcp_opencode_subagent", { agent: "general", prompt: "Write the tests" }],
       ["mcp_linear_get_issue", { id: "ENG-42" }],
       ["invoke_subagent", { agent: "explore", prompt: "Find mappings" }],
-      ["ask_question", { questions: [{ question: "Continue?", options: [] }] }],
     ]
     for (const [name, rawInput] of cases) {
       const state = mapped(antigravity(name, rawInput))

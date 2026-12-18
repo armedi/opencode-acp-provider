@@ -8,6 +8,7 @@ import { Schema } from "effect"
 import packageJson from "../package.json" with { type: "json" }
 import type { AcpMcpServer } from "./acp-client.ts"
 import { backstopSession, type BackstopSession } from "./backstop.ts"
+import { QuestionDeniedError } from "./elicitation.ts"
 import type { AcpServerConfig, LogFn, McpCatalog, McpLease } from "./server-manager.ts"
 import type { LocalService } from "./steering.ts"
 import { basicAuth, BodyTooLargeError, endFailedResponse, errorMessage, listenLocal, readBody, sleep } from "./util.ts"
@@ -438,6 +439,12 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
 
 class QuestionFormError extends Error {}
 
+const FORM_POLL_MS = 300
+const FORM_CREATE_TIMEOUT_MS = 10_000
+const MAX_FORM_POLL_FAILURES = 10
+/** How long a cancelled question keeps looking for its approval request to close it. */
+const APPROVAL_CLEANUP_MS = 2_000
+
 function questionFields(questions: any[]) {
   return questions.map((question, index) => ({
     key: `q${index}`,
@@ -493,45 +500,92 @@ async function askViaForm(
   }
   const endpoint = `${base}/api/session/${encodeURIComponent(sessionKey)}/form`
 
-  const created = await fetch(endpoint, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ title: "Questions", metadata: { kind: "question" }, fields: questionFields(questions) }),
-    signal,
-  }).catch((error) => {
-    throw new QuestionFormError(errorMessage(error))
-  })
-  if (!created.ok) {
-    const detail = await created.text().catch(() => "")
-    throw new QuestionFormError(`form API returned ${created.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`)
-  }
-  const form = ((await created.json().catch(() => undefined)) as any)?.data
-  if (!form?.id) throw new QuestionFormError("form API did not return a form id")
-
-  const formEndpoint = `${endpoint}/${encodeURIComponent(form.id)}`
-  try {
-    while (true) {
-      if (signal.aborted) throw signal.reason ?? new Error("aborted")
-      const response = await fetch(formEndpoint, { headers, signal })
-      if (response.ok) {
-        const detail = ((await response.json().catch(() => undefined)) as any)?.data
-        const state = detail?.state
-        if (state?.status === "answered") return answeredQuestions(questions, state.answer ?? {})
-        if (state?.status === "cancelled") throw new Error(state.message || "The user dismissed this question")
-      } else if (response.status === 404) {
-        throw new Error("The question form was closed")
-      } else {
-        log?.("warn", `question form poll returned ${response.status}`)
-      }
-      await sleep(300, signal)
-    }
-  } catch (error) {
-    await fetch(formEndpoint, {
+  const aborted = () => signal.reason ?? new Error("aborted")
+  if (signal.aborted) throw aborted()
+  // Our own id, so a form whose creation response never arrived can still be found and closed.
+  const requestedId = `frm_${randomUUID().replace(/-/g, "")}`
+  const closeForm = (id: string) =>
+    fetch(`${endpoint}/${encodeURIComponent(id)}`, {
       method: "DELETE",
       headers,
       body: JSON.stringify({ message: "The question was cancelled because the request was interrupted." }),
       signal: AbortSignal.timeout(2_000),
     }).catch(() => {})
+  let created: Response
+  try {
+    // Not tied to `signal`: a cancel while the form is being created must still learn its id to close it.
+    created = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        id: requestedId,
+        title: "Questions",
+        metadata: { kind: "question" },
+        fields: questionFields(questions),
+      }),
+      signal: AbortSignal.timeout(FORM_CREATE_TIMEOUT_MS),
+    })
+  } catch (error) {
+    // OpenCode may have created the form before the response was lost; close it before anything else asks.
+    await closeForm(requestedId)
+    // A cancelled request is not an unavailable API: no fallback to the builtin tool.
+    if (signal.aborted) throw aborted()
+    throw new QuestionFormError(errorMessage(error))
+  }
+  if (!created.ok) {
+    if (signal.aborted) throw aborted()
+    const detail = await created.text().catch(() => "")
+    throw new QuestionFormError(`form API returned ${created.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`)
+  }
+  // An OpenCode that ignores a caller's id reports its own.
+  const form = ((await created.json().catch(() => undefined)) as any)?.data
+  const formId = typeof form?.id === "string" && form.id ? form.id : undefined
+  if (!formId) {
+    await closeForm(requestedId)
+    if (signal.aborted) throw aborted()
+    throw new QuestionFormError("form API did not return a form id")
+  }
+
+  const formEndpoint = `${endpoint}/${encodeURIComponent(formId)}`
+  // The form closed on its own (answered, dismissed or gone), so there is nothing to cancel.
+  let settled = false
+  let pollFailures = 0
+  try {
+    while (true) {
+      if (signal.aborted) throw aborted()
+      let response: Response
+      try {
+        response = await fetch(formEndpoint, { headers, signal })
+      } catch (error) {
+        if (signal.aborted) throw aborted()
+        // One failed poll must not close a form the user is still filling in.
+        if (++pollFailures >= MAX_FORM_POLL_FAILURES) throw error
+        log?.("warn", `question form poll failed: ${errorMessage(error)}`)
+        await sleep(FORM_POLL_MS, signal)
+        continue
+      }
+      pollFailures = 0
+      if (response.ok) {
+        const detail = ((await response.json().catch(() => undefined)) as any)?.data
+        const state = detail?.state
+        if (state?.status === "answered") {
+          settled = true
+          return answeredQuestions(questions, state.answer ?? {})
+        }
+        if (state?.status === "cancelled") {
+          settled = true
+          throw new Error(state.message || "The user dismissed this question")
+        }
+      } else if (response.status === 404) {
+        settled = true
+        throw new Error("The question form was closed")
+      } else {
+        log?.("warn", `question form poll returned ${response.status}`)
+      }
+      await sleep(FORM_POLL_MS, signal)
+    }
+  } catch (error) {
+    if (!settled) await closeForm(formId)
     throw error
   }
 }
@@ -570,6 +624,156 @@ function buildInstructions(tools: McpTool[]) {
   return lines.join("\n")
 }
 
+function findTool<T extends { name?: string; id?: string }>(available: readonly T[], ...names: string[]): T | undefined {
+  for (const name of names) {
+    const match =
+      available.find((tool) => tool.name === name) ??
+      available.find((tool) => tool.name === `opencode.${name}`) ??
+      available.find((tool) => tool.id === `opencode.tool.${name}`) ??
+      available.find((tool) => tool.id?.endsWith(`.${name}`))
+    if (match) return match
+  }
+  return undefined
+}
+
+async function invokeTool(ctx: Ctx, sessionKey: string, tool: any, args: any, signal: AbortSignal) {
+  const session = await ctx.session.get({ sessionID: sessionKey as any }).catch(() => undefined)
+  // The public plugin API exposes tool.execute, not the session's tool
+  // pipeline, so `execute.before`/`after` hooks do not run for MCP-originated
+  // calls. The wrapped builtins assert their own permissions.
+  const context = {
+    sessionID: sessionKey,
+    agent: (session as any)?.agent ?? "build",
+    messageID: randomUUID(),
+    id: randomUUID(),
+    signal,
+    progress: async () => {},
+  }
+  return tool.execute(args, context)
+}
+
+/**
+ * Assert the session's `question` permission. `permission.assert` takes no
+ * signal, so an approval prompt still open when the request is cancelled is
+ * closed through the permission API, found by a marker in its metadata. It is
+ * answered `once` rather than `reject`: OpenCode cascades a rejection to every
+ * pending request of the session with the same source, and this request has
+ * none, so a rejection would also refuse unrelated approvals. The cancelled
+ * request is ignored either way.
+ */
+async function assertQuestion(ctx: Ctx, sessionKey: string, signal: AbortSignal) {
+  if (signal.aborted) throw signal.reason ?? new Error("aborted")
+  const marker = randomUUID()
+  const asserted = ctx.permission.assert({
+    sessionID: sessionKey as any,
+    action: "question",
+    resources: ["*"],
+    metadata: { acpQuestion: marker },
+  } as any)
+  let onAbort = () => {}
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason ?? new Error("aborted"))
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+  let assertSettled = false
+  asserted.then(
+    () => (assertSettled = true),
+    () => (assertSettled = true),
+  )
+  try {
+    await Promise.race([asserted, aborted])
+  } catch (error) {
+    if (signal.aborted) await closeApproval(ctx, sessionKey, marker, () => assertSettled)
+    throw error
+  } finally {
+    signal.removeEventListener("abort", onAbort)
+  }
+}
+
+/**
+ * Close the approval request tagged with `marker`. A cancel can arrive before OpenCode has registered
+ * the request, so keep looking briefly until it appears or the assertion settles on its own.
+ */
+async function closeApproval(ctx: Ctx, sessionKey: string, marker: string, settled: () => boolean) {
+  const permission = ctx.permission as any
+  if (typeof permission.list !== "function" || typeof permission.reply !== "function") return
+  const deadline = Date.now() + APPROVAL_CLEANUP_MS
+  while (!settled() && Date.now() < deadline) {
+    const pending = ((await permission.list({ sessionID: sessionKey }).catch(() => [])) ?? []) as any[]
+    const request = pending.find((entry) => entry?.metadata?.acpQuestion === marker)
+    if (request) {
+      await permission.reply({ sessionID: sessionKey, requestID: request.id, decision: "once" }).catch(() => {})
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50).unref?.())
+  }
+}
+
+/** Ask through the local form API when the server has one, else through the builtin question tool. */
+async function askUser(
+  ctx: Ctx,
+  sessionKey: string,
+  builtin: any,
+  args: any,
+  signal: AbortSignal,
+  localService?: LocalServiceSource,
+  log?: LogFn,
+  approved = false,
+) {
+  const service = typeof localService === "function" ? await localService() : localService
+  if (service) {
+    // The HTTP form route skips the session's tool policy, which the builtin tool applies itself.
+    if (!approved) {
+      try {
+        await assertQuestion(ctx, sessionKey, signal)
+      } catch (error) {
+        if (signal.aborted) throw error
+        throw new QuestionDeniedError(errorMessage(error))
+      }
+    }
+    try {
+      return await askViaForm(ctx, service, sessionKey, args, signal, log)
+    } catch (error) {
+      if (!(error instanceof QuestionFormError)) throw error
+      log?.("warn", `question form API unavailable (${error.message}); using the builtin question tool`)
+    }
+  }
+  if (!builtin) throw new Error("OpenCode's question tool is not available")
+  return await invokeTool(ctx, sessionKey, builtin, args, signal)
+}
+
+/**
+ * Ask the user questions in an OpenCode session, the way the MCP `question`
+ * tool does, and return the answers per question.
+ */
+export async function askQuestions(
+  ctx: Ctx,
+  sessionKey: string,
+  questions: unknown[],
+  signal: AbortSignal,
+  options: {
+    localService?: LocalServiceSource
+    log?: LogFn
+    /** The session's `question` permission was already granted for this request, e.g. on an earlier attempt. */
+    approved?: boolean
+  } = {},
+): Promise<string[][]> {
+  const builtin = findTool(await ctx.tool.list().catch(() => []), "question")
+  const result = await askUser(
+    ctx,
+    sessionKey,
+    builtin,
+    { questions },
+    signal,
+    options.localService,
+    options.log,
+    options.approved,
+  )
+  const answers = result?.output?.answers ?? result?.metadata?.answers
+  if (!Array.isArray(answers)) throw new Error("The question returned no answers")
+  return answers.map((answer: unknown) => (Array.isArray(answer) ? answer.map(String) : []))
+}
+
 async function buildTools(
   ctx: Ctx,
   sessionKey: string,
@@ -579,34 +783,8 @@ async function buildTools(
 ): Promise<McpTool[]> {
   const tools: McpTool[] = []
   const available = await ctx.tool.list().catch(() => [])
-
-  const find = (...names: string[]) => {
-    for (const name of names) {
-      const match =
-        available.find((tool) => tool.name === name) ??
-        available.find((tool) => tool.name === `opencode.${name}`) ??
-        available.find((tool) => tool.id === `opencode.tool.${name}`) ??
-        available.find((tool) => tool.id?.endsWith(`.${name}`))
-      if (match) return match
-    }
-    return undefined
-  }
-
-  const invoke = async (tool: any, args: any, signal: AbortSignal) => {
-    const session = await ctx.session.get({ sessionID: sessionKey }).catch(() => undefined)
-    // The public plugin API exposes tool.execute, not the session's tool
-    // pipeline, so `execute.before`/`after` hooks do not run for MCP-originated
-    // calls. The wrapped builtins assert their own permissions.
-    const context = {
-      sessionID: sessionKey,
-      agent: session?.agent ?? "build",
-      messageID: randomUUID(),
-      id: randomUUID(),
-      signal,
-      progress: async () => {},
-    }
-    return tool.execute(args, context)
-  }
+  const find = (...names: string[]) => findTool(available, ...names)
+  const invoke = (tool: any, args: any, signal: AbortSignal) => invokeTool(ctx, sessionKey, tool, args, signal)
 
   const backstop = available.find((tool) => tool.id === "backstop_check")
   const backstopSchema = backstop && schemaRecord(nativeSchema(backstop.input))
@@ -722,18 +900,8 @@ async function buildTools(
           ),
         },
       }, ["questions"]),
-      call: async (args, signal) => {
-        const service = typeof localService === "function" ? await localService() : localService
-        if (service) {
-          try {
-            return toMcpResult(await askViaForm(ctx, service, sessionKey, args ?? {}, signal, log))
-          } catch (error) {
-            if (!(error instanceof QuestionFormError)) throw error
-            log?.("warn", `question form API unavailable (${error.message}); using the builtin question tool`)
-          }
-        }
-        return toMcpResult(await invoke(question, args ?? {}, signal))
-      },
+      call: async (args, signal) =>
+        toMcpResult(await askUser(ctx, sessionKey, question, args ?? {}, signal, localService, log)),
     })
   }
 
