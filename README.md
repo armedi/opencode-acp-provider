@@ -313,6 +313,23 @@ The switch applies to the live ACP session and to any session the conversation o
 server's `mode` option. Mode changes the agent makes itself (`current_mode_update`) are followed. The command
 is handled by the plugin, so it replaces an agent command of the same name.
 
+## State RPC for GUI clients
+
+The plugin registers an `acp-provider` RPC (`POST /api/rpc/acp-provider/<method>`, or `Server.RpcAsync("acp-provider", ...)`
+from a GUI plugin, which needs the `server-write` capability) so a client can show and change a conversation's ACP
+status:
+
+| Method | Input | Returns |
+| --- | --- | --- |
+| `getState` | `{ sessionID }` | the state below |
+| `setMode` | `{ sessionID, mode }` (id or name) | the state after switching, as `/<server>:mode` does |
+
+The state is `{ sessionID, server, agent, connected, busy, modes, context }`: `server`/`agent` are null for a
+non-ACP model, `modes` is `{ currentModeId?, availableModes }` or null, and `context` is the agent's last
+`usage_update` occupancy `{ used, size? }` or null. A `stateChanged` event (`rpc.acp-provider.stateChanged` on the
+event stream) carries the same shape whenever a turn starts or ends, the context occupancy changes, or the mode
+changes. [opencode-acp-gui](https://github.com/spequer/opencode-acp-gui) uses it for a composer status pill.
+
 ## Agent processes
 
 One process per agent is shared by every OpenCode directory (Antigravity and any agent that takes
