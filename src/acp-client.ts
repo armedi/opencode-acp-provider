@@ -48,7 +48,10 @@ export interface PromptResult {
 
 const tokenCount = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined)
 
-function turnUsage(context: { used?: unknown; size?: unknown } | undefined, spent: Record<string, unknown> | undefined) {
+export function turnUsage(
+  context: { used?: unknown; size?: unknown } | undefined,
+  spent: Record<string, unknown> | undefined,
+) {
   const usage: AcpTurnUsage = {
     contextUsed: tokenCount(context?.used),
     contextSize: tokenCount(context?.size),

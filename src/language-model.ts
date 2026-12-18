@@ -195,21 +195,24 @@ function unknownUsage() {
 
 /** The shim's chat-completions `usage` as AI SDK v3 usage. */
 export function usageOf(usage: any) {
-  const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
+  const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined)
   const input = count(usage?.prompt_tokens)
   const output = count(usage?.completion_tokens)
-  const cacheRead = count(usage?.prompt_tokens_details?.cached_tokens)
-  const reasoning = count(usage?.completion_tokens_details?.reasoning_tokens)
+  const rawCacheRead = count(usage?.prompt_tokens_details?.cached_tokens)
+  const rawReasoning = count(usage?.completion_tokens_details?.reasoning_tokens)
+  // Drop inconsistent breakdowns so noCache + cacheRead never exceeds prompt_tokens.
+  const cacheRead = input !== undefined && rawCacheRead !== undefined && rawCacheRead <= input ? rawCacheRead : undefined
+  const reasoning = output !== undefined && rawReasoning !== undefined && rawReasoning <= output ? rawReasoning : undefined
   return {
     inputTokens: {
       total: input,
-      noCache: input !== undefined && cacheRead !== undefined ? Math.max(0, input - cacheRead) : input,
+      noCache: input !== undefined && cacheRead !== undefined ? input - cacheRead : input,
       cacheRead,
       cacheWrite: undefined,
     },
     outputTokens: {
       total: output,
-      text: output !== undefined && reasoning !== undefined ? Math.max(0, output - reasoning) : output,
+      text: output !== undefined && reasoning !== undefined ? output - reasoning : output,
       reasoning,
     },
   }

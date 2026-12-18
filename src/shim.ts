@@ -34,18 +34,40 @@ export interface ShimOptions {
   reportUsage?: boolean
 }
 
-/** A turn's ACP usage in the chat-completions `usage` shape. */
+/**
+ * A turn's ACP usage in the chat-completions `usage` shape.
+ *
+ * OpenCode sums `input + output + reasoning + cache.read + cache.write` for context occupancy.
+ * When `usage_update` supplied a `contextUsed` snapshot, emit only that occupancy so turn-wide
+ * output/cache counters (spanning multiple model calls and overlapping with `contextUsed`) do not
+ * inflate the context count.
+ */
 export function openAiUsage(usage: AcpTurnUsage | undefined) {
   if (!usage) return undefined
-  const prompt = usage.contextUsed ?? usage.inputTokens
+  if (usage.contextUsed !== undefined) {
+    return {
+      prompt_tokens: usage.contextUsed,
+      completion_tokens: 0,
+      total_tokens: usage.contextUsed,
+    }
+  }
+  const prompt = usage.inputTokens
   const completion = usage.outputTokens
   if (prompt === undefined && completion === undefined) return undefined
+  const cached =
+    usage.cachedReadTokens !== undefined && prompt !== undefined && usage.cachedReadTokens <= prompt
+      ? usage.cachedReadTokens
+      : undefined
+  const reasoning =
+    usage.thoughtTokens !== undefined && completion !== undefined && usage.thoughtTokens <= completion
+      ? usage.thoughtTokens
+      : undefined
   return {
     prompt_tokens: prompt ?? 0,
     completion_tokens: completion ?? 0,
     total_tokens: (prompt ?? 0) + (completion ?? 0),
-    ...(usage.cachedReadTokens !== undefined ? { prompt_tokens_details: { cached_tokens: usage.cachedReadTokens } } : {}),
-    ...(usage.thoughtTokens !== undefined ? { completion_tokens_details: { reasoning_tokens: usage.thoughtTokens } } : {}),
+    ...(cached !== undefined ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
+    ...(reasoning !== undefined ? { completion_tokens_details: { reasoning_tokens: reasoning } } : {}),
   }
 }
 

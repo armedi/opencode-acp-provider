@@ -1072,7 +1072,11 @@ test("captures background shell completion, remaps toolCallId, and streams witho
           rawOutput: update.rawOutput,
         }),
     })
-    expect(turn2).toEqual({ stopReason: "end_turn", text: "background done" })
+    expect(turn2).toEqual({
+      stopReason: "end_turn",
+      text: "background done",
+      usage: { contextUsed: 42, contextSize: 200 },
+    })
     expect(turn2Updates.find((item) => item.sessionUpdate === "tool_call_update")).toMatchObject({
       toolCallId: "bg-1:result",
       status: "completed",
