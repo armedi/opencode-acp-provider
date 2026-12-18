@@ -1875,6 +1875,51 @@ test("announces the opened, idle session when a turn is cancelled after a queued
   }
 })
 
+test("a compaction updates the reported context occupancy", async () => {
+  const dir = await cwd()
+  const changes: Array<number | undefined> = []
+  let instance!: AcpServerManager
+  instance = manager({
+    defaultCwd: dir,
+    onSessionState: (server, key) => changes.push(instance.sessionState(server, key).context?.used),
+  }).instance
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionState("fake", "chat").context).toEqual({ used: 12, size: 200 })
+    changes.length = 0
+    await instance.compact({ server: "fake", key: "chat" })
+    expect(instance.sessionState("fake", "chat").context).toEqual({ used: 3, size: 200 })
+    expect(changes).toContain(3)
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("a fresh ACP session does not report the previous session's context", async () => {
+  const dir = await cwd()
+  const started: Array<{ used: number | undefined }> = []
+  let instance!: AcpServerManager
+  instance = manager({
+    defaultCwd: dir,
+    maxSessions: 1,
+    onSessionState: (server, key) => {
+      const state = instance.sessionState(server, key)
+      if (key === "chat" && state.connected && state.busy) started.push({ used: state.context?.used })
+    },
+  }).instance
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await instance.run({ server: "fake", prompt: "evict", key: "other", sessionKey: "other" })
+    started.length = 0
+    await instance.run({ server: "fake", prompt: "again", key: "chat", sessionKey: "chat" })
+    expect(started[0]).toEqual({ used: undefined })
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("announces disconnection on pool eviction and idle state after a background continuation finishes", async () => {
   const dir = await cwd()
   const snapshots: Array<{ key: string; connected: boolean; busy: boolean }> = []

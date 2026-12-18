@@ -1190,6 +1190,8 @@ export class AcpServerManager {
           }
           this.pools.set(poolKey, created)
           if (this.negotiating.get(poolKey) === negotiating) this.negotiating.delete(poolKey)
+          // A fresh ACP session starts with its own context; a resumed one keeps the occupancy it had.
+          if (!reused) this.contextUsage.delete(modeKey(input.server, input.key!))
           this.log(
             "debug",
             `opened ACP session ${session.sessionId} for key ${input.key!.slice(0, 24)} in ${Date.now() - sessionStartedAt}ms`,
@@ -1839,6 +1841,8 @@ export class AcpServerManager {
       return pooled.client.prompt(pooled.sessionId, "/compact", {
         owner: this,
         onUpdate: (update) => {
+          // The agent reports the shrunken context like any turn's.
+          this.observeState(pooled, update)
           // Claude Code reports a compaction as a tool call with its context size before and after.
           const output = update.rawOutput as { preTokens?: unknown; postTokens?: unknown } | undefined
           if (typeof output?.preTokens === "number" && typeof output.postTokens === "number") {

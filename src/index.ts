@@ -293,6 +293,9 @@ export default Plugin.define({
         // The state as of this change: a short turn can finish before the checks below, and reading it
         // afterwards would report its start and end both as idle.
         const snapshot = describeState(key, server)
+        // Fill in the stored mode later only if it was still unread now; a choice made meanwhile belongs to a
+        // later event.
+        const storedModeUnread = !snapshot.connected && !manager.modeChoiceLoaded(server, key)
         // Chained per conversation so events keep their order across the async checks below.
         const previous = stateEmits.get(key) ?? Promise.resolve()
         const next = previous.then(async () => {
@@ -302,7 +305,7 @@ export default Plugin.define({
           const providerID = session?.model?.providerID
           if (session && (!providerID || serverForProvider.get(providerID) !== server)) return
           // Before the conversation reconnects, its mode is the stored choice.
-          if (!snapshot.connected) {
+          if (storedModeUnread) {
             const modes = await manager.loadSessionModes(server, key).catch(() => undefined)
             if (modes) snapshot.modes = modes
           }
