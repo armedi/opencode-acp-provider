@@ -1650,6 +1650,37 @@ test("follows the agent's mode on a resumed session that reported no modes", asy
   }
 })
 
+test("reading modes does not wait for a session that is still opening", async () => {
+  const dir = await cwd()
+  const { sessionStore } = store()
+  const { instance } = manager({
+    defaultCwd: dir,
+    sessions: sessionStore,
+    agentArgs: ["--modes"],
+    mcp: {
+      async prepare() {
+        return {
+          async open() {
+            await wait(600)
+            return { servers: [], release() {} }
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    const turn = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(30)
+    const startedAt = Date.now()
+    await instance.loadSessionModes("fake", "chat")
+    expect(Date.now() - startedAt).toBeLessThan(300)
+    await turn
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("a stopped manager refuses mode switches", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })
