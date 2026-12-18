@@ -88,6 +88,13 @@ export interface AcpModelInfo {
   defaultEffort?: string
 }
 
+/**
+ * A plugin reload keeps the agent processes, and their clients, of the previous plugin build. One from before mode
+ * tracking has no `sessionModes`; it reports none.
+ */
+const clientModes = (client: AcpClient, sessionId: string): AcpSessionModes | undefined =>
+  typeof client.sessionModes === "function" ? client.sessionModes(sessionId) : undefined
+
 const modeKey = (server: string, key: string) => `${server}\u0000${key}`
 
 export interface AcpServerState {
@@ -1225,7 +1232,7 @@ export class AcpServerManager {
   }
 
   private recordModes(state: AcpServerState, client: AcpClient, sessionId: string) {
-    const modes = client.sessionModes(sessionId)
+    const modes = clientModes(client, sessionId)
     if (!modes) return
     const changed = state.modes?.availableModes.map((mode) => mode.id).join() !== modes.availableModes.map((mode) => mode.id).join()
     state.modes = { availableModes: modes.availableModes }
@@ -1244,7 +1251,7 @@ export class AcpServerManager {
    */
   sessionModes(server: string, key: string): AcpSessionModes | undefined {
     for (const pooled of this.pooledFor(server, key)) {
-      const modes = pooled.client.sessionModes(pooled.sessionId)
+      const modes = clientModes(pooled.client, pooled.sessionId)
       if (modes) return modes
     }
     const state = this.get(server)
