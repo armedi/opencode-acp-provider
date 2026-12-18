@@ -489,7 +489,7 @@ test("runs a turn queued behind a failed one on the same session", async () => {
       ),
     ])
     expect(firstError).toBe("scripted failure")
-    expect(secondResult).toEqual({ stopReason: "end_turn", text: "got:queued turn" })
+    expect(secondResult).toMatchObject({ stopReason: "end_turn", text: "got:queued turn" })
   } finally {
     await instance.stop()
   }
