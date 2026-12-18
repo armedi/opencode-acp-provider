@@ -1699,6 +1699,19 @@ test("a mode the agent reports right after acknowledging a switch wins", async (
   }
 })
 
+test("reports a current mode the agent names without a catalog, with nothing to switch to", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "switch mode to plan", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")).toEqual({ currentModeId: "plan", availableModes: [] })
+    await expect(instance.setSessionMode("fake", "chat", "plan")).rejects.toThrow("has not reported any session modes")
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("a stopped manager refuses mode switches", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })

@@ -210,7 +210,7 @@ export async function runModeCommand(input: {
   if (!state) throw new Error(`ACP server "${server}" is no longer configured.`)
   const agent = agentName(state.config)
   const modes = await manager.loadSessionModes(server, sessionID)
-  if (!modes) throw new Error(`${agent} has not reported any session modes yet. Send it a message first.`)
+  if (!modes?.availableModes.length) throw new Error(`${agent} has not reported any session modes yet. Send it a message first.`)
   const typed = input.text.trim()
   let modeId: string | undefined
   if (typed) {
