@@ -1373,8 +1373,11 @@ export class AcpServerManager {
     if (this.modeOverridesLoaded.has(k) || !this.sessions) return this.modeOverrides.get(k)
     try {
       const stored = await this.sessions.get(storedModeKey(k))
-      this.modeOverridesLoaded.add(k)
-      if (stored && !this.modeOverrides.has(k)) this.modeOverrides.set(k, stored)
+      // A choice set or cleared while this read was out is newer than what it read.
+      if (!this.modeOverridesLoaded.has(k)) {
+        this.modeOverridesLoaded.add(k)
+        if (stored && !this.modeOverrides.has(k)) this.modeOverrides.set(k, stored)
+      }
     } catch (error) {
       // Not marked loaded, so the next control step reads it again.
       this.log("warn", `could not read a stored ACP mode: ${errorMessage(error)}`)
