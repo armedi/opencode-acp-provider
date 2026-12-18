@@ -599,6 +599,44 @@ async function invokeTool(ctx: Ctx, sessionKey: string, tool: any, args: any, si
   return tool.execute(args, context)
 }
 
+/**
+ * Assert the session's `question` permission. `permission.assert` takes no
+ * signal, so an approval prompt still open when the request is cancelled is
+ * rejected through the permission API, found by a marker in its metadata.
+ */
+async function assertQuestion(ctx: Ctx, sessionKey: string, signal: AbortSignal) {
+  if (signal.aborted) throw signal.reason ?? new Error("aborted")
+  const marker = randomUUID()
+  const asserted = ctx.permission.assert({
+    sessionID: sessionKey as any,
+    action: "question",
+    resources: ["*"],
+    metadata: { acpQuestion: marker },
+  } as any)
+  let onAbort = () => {}
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason ?? new Error("aborted"))
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+  try {
+    await Promise.race([asserted, aborted])
+  } catch (error) {
+    if (signal.aborted) {
+      asserted.catch(() => {})
+      const pending = ((await (ctx.permission as any).list?.({ sessionID: sessionKey }).catch(() => [])) ?? []) as any[]
+      const request = pending.find((entry) => entry?.metadata?.acpQuestion === marker)
+      if (request) {
+        await (ctx.permission as any)
+          .reply({ sessionID: sessionKey, requestID: request.id, decision: "reject", message: "The question was cancelled." })
+          .catch(() => {})
+      }
+    }
+    throw error
+  } finally {
+    signal.removeEventListener("abort", onAbort)
+  }
+}
+
 /** Ask through the local form API when the server has one, else through the builtin question tool. */
 async function askUser(
   ctx: Ctx,
@@ -613,7 +651,7 @@ async function askUser(
   if (service) {
     // The HTTP form route skips the session's tool policy, which the builtin tool applies itself.
     try {
-      await ctx.permission.assert({ sessionID: sessionKey as any, action: "question", resources: ["*"] } as any)
+      await assertQuestion(ctx, sessionKey, signal)
     } catch (error) {
       if (signal.aborted) throw error
       throw new QuestionDeniedError(errorMessage(error))

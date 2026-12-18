@@ -923,7 +923,9 @@ test("does not open a form when the session denies the question permission", asy
     const error = await askQuestions(ctx, "ses_caller", questions, new AbortController().signal, { localService }).catch((e) => e)
     expect(error).toBeInstanceOf(QuestionDeniedError)
     expect(error.message).toBe("Permission denied: question: question is denied")
-    expect(asserted).toEqual([{ sessionID: "ses_caller", action: "question", resources: ["*"] }])
+    expect(asserted).toEqual([
+      { sessionID: "ses_caller", action: "question", resources: ["*"], metadata: { acpQuestion: expect.any(String) } },
+    ])
 
     const elicited = await answerElicitation(
       { mode: "form", requestedSchema: { properties: { ok: { type: "boolean", title: "Proceed?" } } } },
@@ -933,6 +935,52 @@ test("does not open a form when the session denies the question permission", asy
     expect(elicited).toEqual({ action: "decline" })
     expect(requests).toBe(0)
     expect(builtinRuns).toBe(0)
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("rejects a pending question approval when the request is cancelled", async () => {
+  let posted = 0
+  const forms = Bun.serve({
+    port: 0,
+    fetch: () => {
+      posted += 1
+      return Response.json({ data: { id: "frm_never" } })
+    },
+  })
+  const pending: any[] = []
+  const replies: any[] = []
+  const ctx = context({
+    permission: {
+      assert: (input: any) =>
+        new Promise<void>((_, reject) => {
+          pending.push({ id: "per_1", sessionID: input.sessionID, metadata: input.metadata, reject })
+        }),
+      list: async () => pending.map(({ reject, ...request }) => request),
+      reply: async (input: any) => {
+        replies.push(input)
+        pending.find((request) => request.id === input.requestID)?.reject(new Error("rejected"))
+      },
+    },
+  })
+  const controller = new AbortController()
+  try {
+    const asking = askQuestions(
+      ctx,
+      "ses_caller",
+      [{ header: "Q", question: "Proceed?", options: [{ label: "Yes", description: "" }] }],
+      controller.signal,
+      { localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" } },
+    ).catch((error) => error)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(pending).toHaveLength(1)
+    controller.abort(new Error("turn cancelled"))
+    expect(String(await asking)).toContain("turn cancelled")
+    expect(replies).toEqual([
+      { sessionID: "ses_caller", requestID: "per_1", decision: "reject", message: "The question was cancelled." },
+    ])
+    expect(posted).toBe(0)
   } finally {
     forms.stop(true)
   }

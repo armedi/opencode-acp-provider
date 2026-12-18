@@ -173,7 +173,7 @@ describe("readElicitationForm", () => {
 
   test("rejects forms OpenCode cannot ask", () => {
     expect(readElicitationForm({ requestedSchema: { properties: { s: { type: "string", format: "ipv4" } } } })).toBeUndefined()
-    expect(readElicitationForm({ requestedSchema: { properties: { s: { type: "string", pattern: "(" } } } })).toBeUndefined()
+    expect(readElicitationForm({ requestedSchema: { properties: { s: { type: "string", pattern: "^(a+)+$" } } } })).toBeUndefined()
     expect(readElicitationForm({ mode: "url", requestedSchema: antigravityForm.requestedSchema })).toBeUndefined()
     expect(readElicitationForm({ requestedSchema: { properties: {} } })).toBeUndefined()
     expect(readElicitationForm({ requestedSchema: { properties: { n: { type: "number" } } } })).toBeUndefined()

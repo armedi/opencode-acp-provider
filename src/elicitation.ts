@@ -33,7 +33,6 @@ interface Choice {
 interface TextRules {
   minLength?: number
   maxLength?: number
-  pattern?: RegExp
   format?: string
 }
 
@@ -87,19 +86,17 @@ function count(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined
 }
 
-/** Undefined when the schema asks for a constraint the adapter cannot check. */
+/**
+ * Undefined when the schema asks for a constraint the adapter cannot check.
+ * That includes `pattern`: an agent-supplied regex runs synchronously, so a
+ * catastrophic one would block OpenCode's event loop.
+ */
 function readTextRules(schema: Record<string, any>): TextRules | undefined {
+  if (schema.pattern !== undefined) return undefined
   const rules: TextRules = { minLength: count(schema.minLength), maxLength: count(schema.maxLength) }
   if (schema.format !== undefined) {
     if (typeof schema.format !== "string" || !FORMATS[schema.format]) return undefined
     rules.format = schema.format
-  }
-  if (schema.pattern !== undefined) {
-    try {
-      rules.pattern = new RegExp(String(schema.pattern), "u")
-    } catch {
-      return undefined
-    }
   }
   return rules
 }
@@ -110,7 +107,6 @@ function textProblem(label: string, text: string, rules: TextRules | undefined):
   if (rules.minLength !== undefined && length < rules.minLength) return `${label}: needs at least ${rules.minLength} characters`
   if (rules.maxLength !== undefined && length > rules.maxLength) return `${label}: allows at most ${rules.maxLength} characters`
   if (rules.format && !FORMATS[rules.format](text)) return `${label}: must be a valid ${rules.format}`
-  if (rules.pattern && !rules.pattern.test(text)) return `${label}: must match ${rules.pattern.source}`
   return undefined
 }
 
@@ -121,7 +117,6 @@ function textHints(rules: TextRules | undefined): string[] {
   else if (rules.minLength !== undefined) hints.push(`at least ${rules.minLength} characters`)
   else if (rules.maxLength !== undefined) hints.push(`at most ${rules.maxLength} characters`)
   if (rules.format) hints.push(rules.format)
-  if (rules.pattern) hints.push(`matching ${rules.pattern.source}`)
   return hints
 }
 
