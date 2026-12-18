@@ -151,6 +151,9 @@ function handle(message) {
           agentCapabilities: {
             sessionCapabilities: { close: true, ...(canRestore ? { resume: {} } : {}) },
             ...(canRestore ? { loadSession: true } : {}),
+            ...(argument("--prompt-capabilities")
+              ? { promptCapabilities: Object.fromEntries(argument("--prompt-capabilities").split(",").map((name) => [name, true])) }
+              : {}),
           },
           authMethods: [],
         },
@@ -255,6 +258,15 @@ function handle(message) {
         .filter((block) => block?.type === "text")
         .map((block) => block.text)
         .join("\n")
+
+      if (process.argv.includes("--echo-blocks")) {
+        const blocks = (message.params?.prompt ?? []).map((block) =>
+          block?.type === "text" ? { type: "text", text: block.text }
+            : block?.type === "resource" ? { type: "resource", mimeType: block.resource?.mimeType }
+            : { type: block?.type, mimeType: block?.mimeType })
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(blocks) } })
+        return send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
+      }
 
       if (process.argv.includes("--echo-history")) {
         const prompts = sessionPrompts.get(sessionId) ?? []

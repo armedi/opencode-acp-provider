@@ -1,6 +1,6 @@
 export interface ChatMessage {
   role: string
-  content?: string | ReadonlyArray<{ type?: string; text?: unknown }>
+  content?: string | ReadonlyArray<{ type?: string; text?: unknown; [key: string]: unknown }>
 }
 
 interface HistoryLimits {
@@ -32,15 +32,35 @@ export function stripSystemBlocks(text: string): string {
   return stripped === text ? text : stripped.replace(/\n{3,}/g, "\n\n").trim()
 }
 
+/**
+ * A short stand-in for a user attachment. The media itself goes out as prompt content blocks for the current turn;
+ * the marker keeps an attachment-only message from reading as empty and notes earlier attachments in replayed history.
+ */
+function attachmentMarker(part: { type?: string; [key: string]: unknown }): string | undefined {
+  if (part.type === "image_url") return "[attachment: image]"
+  if (part.type === "input_audio") return "[attachment: audio]"
+  if (part.type !== "file" && part.type !== "image") return undefined
+  const file = part.file && typeof part.file === "object" ? (part.file as { filename?: unknown }) : undefined
+  const name = typeof part.filename === "string" ? part.filename : typeof file?.filename === "string" ? file.filename : undefined
+  const mediaType = typeof part.mediaType === "string" ? part.mediaType : typeof part.mimeType === "string" ? part.mimeType : undefined
+  if (mediaType?.startsWith("text/")) return undefined
+  return `[attachment: ${name ?? mediaType ?? part.type}]`
+}
+
 export function textOf(message: ChatMessage): string {
+  const user = message.role === "user"
   const text = typeof message.content === "string"
     ? message.content
     : Array.isArray(message.content)
       ? message.content
-        .flatMap((part) => part?.type === "text" && typeof part.text === "string" && part.text ? [part.text] : [])
+        .flatMap((part) => {
+          if (part?.type === "text") return typeof part.text === "string" && part.text ? [part.text] : []
+          const marker = user && part ? attachmentMarker(part) : undefined
+          return marker ? [marker] : []
+        })
         .join("\n")
       : ""
-  return message.role === "user" ? stripSystemBlocks(text) : text
+  return user ? stripSystemBlocks(text) : text
 }
 
 const conversational = (message: ChatMessage) => message.role === "user" || message.role === "assistant"

@@ -16,6 +16,7 @@ import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
 import { runSetup } from "./setup.ts"
+import { promptBlocks, type AcpAttachment } from "./attachments.ts"
 import {
   isUnsolicitedActivity,
   unsolicitedSummary,
@@ -891,6 +892,8 @@ export class AcpServerManager {
   async run(input: {
     server: string
     prompt: string | { fresh: string; reused: string; system?: string }
+    /** Files attached to this turn; sent as the content blocks the agent supports. */
+    attachments?: AcpAttachment[]
     model?: string
     effort?: string
     key?: string
@@ -950,7 +953,8 @@ export class AcpServerManager {
         try {
           if (mode) await client.setMode(session.sessionId, mode).catch(() => {})
           await this.applyEffort(state, client, session.sessionId, model, effort)
-          return await client.prompt(session.sessionId, prompt, {
+          const content = await promptBlocks(prompt, input.attachments ?? [], client.promptCapabilities)
+          return await client.prompt(session.sessionId, content, {
             owner: this,
             onUpdate: input.onUpdate,
             signal: input.signal,
@@ -1167,12 +1171,15 @@ export class AcpServerManager {
         const instructions = catalog?.instructions
         const system = typeof input.prompt === "string" ? undefined : input.prompt.system
         if (instructions && !system?.includes(instructions)) prompt = `${instructions}\n\n---\n\n${prompt}`
+        const content = await promptBlocks(prompt, input.attachments ?? [], pooled.client.promptCapabilities)
+        if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
+        if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
         pooled.active += 1
         finishStarting()
         pooled.history = "retained"
         const turnTools = new Map<string, TurnToolRecord>()
         const turn = pooled.client
-          .prompt(pooled.sessionId, prompt, {
+          .prompt(pooled.sessionId, content, {
             owner: this,
             onUpdate: (update) => {
               const mapped = this.trackAndRemapUpdate(pooled, update, turnTools)
