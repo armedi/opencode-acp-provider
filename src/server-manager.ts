@@ -1321,9 +1321,10 @@ export class AcpServerManager {
     for (const pooled of this.pooledFor(server, key)) {
       const modes = clientModes(pooled.client, pooled.sessionId)
       if (modes?.availableModes.length) return modes
-      // A resumed session can report its current mode without the catalog; the server's catalog fills in.
-      if (modes?.currentModeId && state?.modes) {
-        return { currentModeId: modes.currentModeId, availableModes: [...state.modes.availableModes] }
+      // A resumed session can report its current mode without the catalog; the server's catalog fills in,
+      // and without one the current mode is still known, with nothing to switch to.
+      if (modes?.currentModeId) {
+        return { currentModeId: modes.currentModeId, availableModes: [...(state?.modes?.availableModes ?? [])] }
       }
     }
     if (!state?.modes) return undefined
@@ -1344,6 +1345,11 @@ export class AcpServerManager {
       await this.loadModeOverride(k)
     }
     return this.sessionModes(server, key)
+  }
+
+  /** Whether the conversation's stored mode choice has been read, or there is no store to read it from. */
+  modeChoiceLoaded(server: string, key: string) {
+    return !this.sessions || this.modeOverridesLoaded.has(modeKey(server, key))
   }
 
   /** Run `fn` after the conversation's earlier control steps; the depth counts it from this call on. */
