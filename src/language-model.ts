@@ -1,6 +1,7 @@
 import { boundedMessages, historyLimits, isAuxiliaryRequest, type ChatMessage } from "./prompt.ts"
 import type { LogFn } from "./server-manager.ts"
 import { errorMessage, sleep } from "./util.ts"
+import { currentTurnAttachments } from "./attachments.ts"
 
 export interface AcpLanguageModelOptions {
   /** ACP server id, as registered with the manager. */
@@ -39,6 +40,7 @@ export function createAcpLanguageModel(options: AcpLanguageModelOptions) {
         "debug",
         `acp language model ${options.server}/${options.model} session=${sessionID ?? "-"} kind=${requestKind ?? "primary"} messages=${call.prompt?.length ?? 0}`,
       )
+      const attachments = isAuxiliaryRequest(requestKind) ? [] : await currentTurnAttachments(call.prompt ?? [])
       const response = await post(
         `${options.url}/chat/completions`,
         {
@@ -59,6 +61,8 @@ export function createAcpLanguageModel(options: AcpLanguageModelOptions) {
               call.prompt ?? [], limits, options.includeSystem === true || isAuxiliaryRequest(requestKind),
             ).map(({ message, text }) => ({ role: message.role, content: text })),
             reasoning_effort: effortOf(call.providerOptions),
+            // Messages carry text only; the shim sends these as prompt content blocks.
+            ...(attachments.length ? { acp_attachments: attachments } : {}),
           }),
           signal: call.abortSignal ?? undefined,
         },

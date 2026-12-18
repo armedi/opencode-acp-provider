@@ -4,6 +4,7 @@ import type { AcpServerManager } from "./server-manager.ts"
 import type { SessionUpdate } from "./acp-client.ts"
 import { applyToolUpdate, planToToolState, type AcpToolState } from "./acp-tools.ts"
 import { buildPrompts, historyLimits, isAuxiliaryRequest, type ChatMessage } from "./prompt.ts"
+import { currentTurnAttachments, parseAttachments } from "./attachments.ts"
 import { BodyTooLargeError, endFailedResponse, errorMessage, listenLocal, readBody } from "./util.ts"
 
 export interface ShimOptions {
@@ -202,6 +203,8 @@ export async function createShim(options: ShimOptions) {
     // render native tool cards; the OpenAI-compatible route keeps inline lines.
     const structuredTools = req.headers["x-acp-tool-events"] === "1"
     const prompt = buildPrompts(messages, limits, auxiliary || options.includeSystem === true)
+    // Auxiliary requests (titles, compaction) only need the text.
+    const attachments = auxiliary ? [] : parseAttachments(body.acp_attachments) ?? (await currentTurnAttachments(messages))
     const continuationHeader = req.headers["x-acp-continuation"]
     let continuation =
       !auxiliary && typeof continuationHeader === "string" && continuationHeader ? continuationHeader : undefined
@@ -263,6 +266,7 @@ export async function createShim(options: ShimOptions) {
         model: target.model,
         effort,
         prompt,
+        attachments,
         key,
         sessionKey: key,
         continuation,

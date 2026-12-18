@@ -17,8 +17,9 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string }
+  | { type: "audio"; data: string; mimeType: string }
   | { type: "resource_link"; uri: string; name?: string; mimeType?: string }
-  | { type: "resource"; resource: { uri: string; mimeType?: string; text?: string } }
+  | { type: "resource"; resource: { uri: string; mimeType?: string; text?: string; blob?: string } }
 
 export interface SessionUpdate {
   sessionUpdate: string
@@ -90,6 +91,7 @@ interface AgentHandshake {
     /** The agent can reload a persisted session with `session/load`. */
     loadSession?: boolean
     sessionCapabilities?: { close?: boolean; resume?: unknown }
+    promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean }
     [key: string]: unknown
   }
   authMethods: unknown
@@ -296,6 +298,18 @@ export class AcpClient {
     const info = this.handshake?.agentInfo
     const name = info && typeof info === "object" ? (info as { name?: unknown }).name : undefined
     return typeof name === "string" ? name : undefined
+  }
+
+  /** The `agentInfo.version` the agent reported at `initialize`. */
+  get agentVersion(): string | undefined {
+    const info = this.handshake?.agentInfo
+    const version = info && typeof info === "object" ? (info as { version?: unknown }).version : undefined
+    return typeof version === "string" ? version : undefined
+  }
+
+  /** Content the agent accepts in a prompt besides text, as it reported at `initialize`. */
+  get promptCapabilities(): { image?: boolean; audio?: boolean; embeddedContext?: boolean } {
+    return this.handshake?.agentCapabilities?.promptCapabilities ?? {}
   }
 
   /** Spawn the agent and run the ACP initialize handshake, restarting if it died. */

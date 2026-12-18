@@ -353,7 +353,8 @@ export default Plugin.define({
         enabled: true,
         capabilities: {
           tools: false,
-          input: ["text"],
+          // Images and PDFs reach every agent: inline when it advertises support, else as a temp file path.
+          input: ["text", "image", "pdf"],
           output: ["text"],
           temperature: false,
         },
@@ -613,9 +614,16 @@ export default Plugin.define({
             const includeSystem = options.includeSystem === true
             if (!includeSystem) event.system = []
             const messages: typeof event.messages = []
-            for (const { message, text } of boundedMessages(event.messages, limits, includeSystem)) {
-              if (message.role !== "tool") messages.push({ ...message, content: [{ type: "text", text }] })
-            }
+            const kept = boundedMessages(event.messages, limits, includeSystem).filter(({ message }) => message.role !== "tool")
+            let currentTurn = kept.length
+            while (currentTurn > 0 && kept[currentTurn - 1]!.message.role === "user") currentTurn--
+            kept.forEach(({ message, text }, index) => {
+              // The current turn keeps its attachments so the shim can send them as content blocks.
+              const media = index >= currentTurn && Array.isArray(message.content)
+                ? message.content.filter((part: { type?: string }) => part?.type !== "text")
+                : []
+              messages.push({ ...message, content: [{ type: "text", text }, ...media] })
+            })
             event.messages = messages
           }
         }),

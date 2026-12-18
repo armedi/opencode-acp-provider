@@ -1175,3 +1175,79 @@ test("interrupts an attached unsolicited continuation and notifies the agent", a
     await instance.stop()
   }
 })
+
+test("sends attachments as content blocks the agent advertises, and a path for the rest", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--echo-blocks", "--prompt-capabilities", "image"] })
+  try {
+    await instance.initialize()
+    const attachments = [
+      { mediaType: "image/png", data: "iVBORw0KGgo=" },
+      { mediaType: "application/pdf", data: "JVBERi0=" },
+    ]
+    for (const key of ["pooled", undefined]) {
+      const turn = await instance.run({ server: "fake", prompt: "look", attachments, ...(key ? { key, sessionKey: key } : {}) })
+      const blocks = JSON.parse(turn.text) as Array<{ type: string; text?: string; mimeType?: string }>
+      expect(blocks.map((block) => block.type)).toEqual(["text", "image"])
+      expect(blocks[1]?.mimeType).toBe("image/png")
+      expect(blocks[0]?.text).toMatch(/^look\n\n\[Attached file \(application\/pdf\): .+\.pdf\]$/)
+    }
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("spills PDFs to a private file for Codex even when it advertises embeddedContext", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--echo-blocks", "--agent-name", "@agentclientprotocol/codex-acp", "--prompt-capabilities", "image,embeddedContext"],
+  })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({
+      server: "fake",
+      prompt: "read",
+      attachments: [{ mediaType: "application/pdf", data: "JVBERi0=", name: "spec.pdf" }],
+      key: "chat",
+      sessionKey: "chat",
+    })
+    const blocks = JSON.parse(turn.text) as Array<{ type: string; text?: string }>
+    expect(blocks.map((block) => block.type)).toEqual(["text"])
+    expect(blocks[0]?.text).toMatch(/^read\n\n\[Attached file \(application\/pdf\): .+\.pdf\]$/)
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("sends PDFs inline as resource blocks to claude-agent-acp 0.99+", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: [
+      "--echo-blocks",
+      "--agent-name",
+      "@agentclientprotocol/claude-agent-acp",
+      "--agent-version",
+      "0.99.0",
+      "--prompt-capabilities",
+      "image,embeddedContext",
+    ],
+  })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({
+      server: "fake",
+      prompt: "read",
+      attachments: [{ mediaType: "application/pdf", data: "JVBERi0=", name: "spec.pdf" }],
+      key: "chat",
+      sessionKey: "chat",
+    })
+    expect(JSON.parse(turn.text)).toEqual([
+      { type: "text", text: "read" },
+      { type: "resource", mimeType: "application/pdf" },
+    ])
+  } finally {
+    await instance.stop()
+  }
+})
