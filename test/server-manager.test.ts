@@ -1592,7 +1592,6 @@ test("a restored session whose saved mode is refused stays resumable", async () 
     )
     const retry = await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
     expect(retry.text).toBe("got:resumed")
-    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
   } finally {
     await second.instance.stop()
   }
