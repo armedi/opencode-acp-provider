@@ -1450,6 +1450,33 @@ test("reports a conversation's ACP state and announces its changes", async () =>
   }
 })
 
+test("announces the opened, idle session when a turn is cancelled after a queued mode switch", async () => {
+  const dir = await cwd()
+  const snapshots: Array<{ connected: boolean; busy: boolean }> = []
+  let instance!: AcpServerManager
+  instance = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-new-session", "120"],
+    onSessionState: (server, key) => {
+      const state = instance.sessionState(server, key)
+      snapshots.push({ connected: state.connected, busy: state.busy })
+    },
+  }).instance
+  try {
+    await instance.initialize()
+    const controller = new AbortController()
+    const turn = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat", signal: controller.signal })
+    await wait(30)
+    await instance.setSessionMode("fake", "chat", "plan")
+    controller.abort()
+    expect((await turn).stopReason).toBe("cancelled")
+    expect(snapshots.some((item) => item.busy)).toBe(true)
+    expect(snapshots.at(-1)).toEqual({ connected: true, busy: false })
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("announces disconnection on pool eviction and idle state after a background continuation finishes", async () => {
   const dir = await cwd()
   const snapshots: Array<{ key: string; connected: boolean; busy: boolean }> = []

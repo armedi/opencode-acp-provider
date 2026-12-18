@@ -938,11 +938,12 @@ export class AcpServerManager {
       this.starting.set(key, (this.starting.get(key) ?? 0) + 1)
     }
     const finishStarting = () => {
-      if (!starting || !key) return
+      if (!starting || !key) return false
       starting = false
       const remaining = (this.starting.get(key) ?? 1) - 1
       if (remaining > 0) this.starting.set(key, remaining)
       else this.starting.delete(key)
+      return true
     }
 
     try {
@@ -1249,7 +1250,8 @@ export class AcpServerManager {
       })
       return await run
     } finally {
-      finishStarting()
+      // A turn that ends before prompting (cancelled, or the session failed to open) reports no start or end.
+      if (finishStarting() && key) this.onSessionState?.(input.server, key)
       if (key && !this.starting.has(key)) this.startCancels.delete(key)
     }
   }
