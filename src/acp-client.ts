@@ -26,9 +26,45 @@ export interface SessionUpdate {
   [key: string]: unknown
 }
 
+/**
+ * Token counts for one turn. `contextUsed`/`contextSize` come from the last `usage_update` (how full the context
+ * window is); the rest from the `session/prompt` result's `usage` (what the turn spent).
+ */
+export interface AcpTurnUsage {
+  contextUsed?: number
+  contextSize?: number
+  inputTokens?: number
+  outputTokens?: number
+  thoughtTokens?: number
+  cachedReadTokens?: number
+  cachedWriteTokens?: number
+  totalTokens?: number
+}
+
 export interface PromptResult {
   stopReason: string
   text: string
+  usage?: AcpTurnUsage
+}
+
+const tokenCount = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined)
+
+export function turnUsage(
+  context: { used?: unknown; size?: unknown } | undefined,
+  spent: Record<string, unknown> | undefined,
+) {
+  const usage: AcpTurnUsage = {
+    contextUsed: tokenCount(context?.used),
+    contextSize: tokenCount(context?.size),
+    inputTokens: tokenCount(spent?.inputTokens),
+    outputTokens: tokenCount(spent?.outputTokens),
+    thoughtTokens: tokenCount(spent?.thoughtTokens),
+    cachedReadTokens: tokenCount(spent?.cachedReadTokens),
+    cachedWriteTokens: tokenCount(spent?.cachedWriteTokens),
+    totalTokens: tokenCount(spent?.totalTokens),
+  }
+  const known = Object.entries(usage).filter(([, value]) => value !== undefined)
+  return known.length ? (Object.fromEntries(known) as AcpTurnUsage) : undefined
 }
 
 /** MCP servers the agent should connect to for a session (ACP `session/new`). */
@@ -967,9 +1003,12 @@ export class AcpClient {
     session.requestPermission = handlers.requestPermission
 
     let text = ""
+    let context: { used?: unknown; size?: unknown } | undefined
     const onUpdate = (update: SessionUpdate) => {
       if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text") {
         text += update.content.text ?? ""
+      } else if (update.sessionUpdate === "usage_update") {
+        context = { used: update.used, size: update.size }
       }
       handlers.onUpdate?.(update)
     }
@@ -991,15 +1030,14 @@ export class AcpClient {
     session.turn = turn
     try {
       const result = await request
-      // Usage stays in the debug log: no ACP number is right for both of the
-      // ways OpenCode reads a step's tokens (context size and spend).
       if (result?.usage || result?._meta?.usage) {
         this.log(
           "debug",
           `ACP turn usage for ${sessionId}: ${JSON.stringify(result.usage ?? null)} turn=${JSON.stringify(result._meta?.usage ?? null)}`,
         )
       }
-      return { stopReason: result?.stopReason ?? "end_turn", text }
+      const usage = turnUsage(context, result?.usage)
+      return { stopReason: result?.stopReason ?? "end_turn", text, ...(usage ? { usage } : {}) }
     } finally {
       if (session.turn === turn) session.turn = undefined
       const current = this.sessions.get(sessionId)

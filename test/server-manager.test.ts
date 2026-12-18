@@ -489,7 +489,7 @@ test("runs a turn queued behind a failed one on the same session", async () => {
       ),
     ])
     expect(firstError).toBe("scripted failure")
-    expect(secondResult).toEqual({ stopReason: "end_turn", text: "got:queued turn" })
+    expect(secondResult).toMatchObject({ stopReason: "end_turn", text: "got:queued turn" })
   } finally {
     await instance.stop()
   }
@@ -1072,7 +1072,11 @@ test("captures background shell completion, remaps toolCallId, and streams witho
           rawOutput: update.rawOutput,
         }),
     })
-    expect(turn2).toEqual({ stopReason: "end_turn", text: "background done" })
+    expect(turn2).toEqual({
+      stopReason: "end_turn",
+      text: "background done",
+      usage: { contextUsed: 42, contextSize: 200 },
+    })
     expect(turn2Updates.find((item) => item.sessionUpdate === "tool_call_update")).toMatchObject({
       toolCallId: "bg-1:result",
       status: "completed",
@@ -1171,6 +1175,38 @@ test("interrupts an attached unsolicited continuation and notifies the agent", a
     instance.interrupt("ses_bg_int")
     const result = await attached
     expect(result.stopReason).toBe("cancelled")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("returns the turn's context occupancy and token usage", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--turn-usage"] })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({ server: "fake", prompt: "count", key: "chat", sessionKey: "chat" })
+    expect(turn.usage).toEqual({
+      contextUsed: 12,
+      contextSize: 200,
+      inputTokens: 90,
+      outputTokens: 30,
+      thoughtTokens: 8,
+      cachedReadTokens: 40,
+      totalTokens: 120,
+    })
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("an agent that only reports usage_update still yields its context occupancy", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({ server: "fake", prompt: "count", key: "chat", sessionKey: "chat" })
+    expect(turn.usage).toEqual({ contextUsed: 12, contextSize: 200 })
   } finally {
     await instance.stop()
   }

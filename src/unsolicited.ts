@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import type { PromptResult, SessionUpdate } from "./acp-client.ts"
+import { turnUsage, type PromptResult, type SessionUpdate } from "./acp-client.ts"
 import { commandOf, record, text } from "./acp-tools/shared.ts"
 
 export interface UnsolicitedTimingOptions {
@@ -133,6 +133,7 @@ export class UnsolicitedTurn {
   private settled = false
   private stopReason = "end_turn"
   private accumulatedText = ""
+  private context?: { used?: unknown; size?: unknown }
   private failure?: Error
   private stepHasMessage = false
   private pendingPermissions = 0
@@ -172,6 +173,8 @@ export class UnsolicitedTurn {
       typeof update.content.text === "string"
     ) {
       this.accumulatedText += update.content.text
+    } else if (update.sessionUpdate === "usage_update") {
+      this.context = { used: update.used, size: update.size }
     }
 
     if (this._attached) this.subscriber?.(update)
@@ -204,13 +207,13 @@ export class UnsolicitedTurn {
 
     if (this.settled) {
       if (this.failure) throw this.failure
-      return { stopReason: this.stopReason, text: this.accumulatedText }
+      return this.result(this.stopReason)
     }
 
     if (signal?.aborted) {
       onAbort?.()
       this.cancel()
-      return { stopReason: "cancelled", text: this.accumulatedText }
+      return this.result("cancelled")
     }
 
     this.subscriber = onUpdate
@@ -240,7 +243,7 @@ export class UnsolicitedTurn {
     this.stopReason = stopReason
     this.clearTimers()
     this.subscriber = undefined
-    const result: PromptResult = { stopReason, text: this.accumulatedText }
+    const result = this.result(stopReason)
     this.onSettled?.(result)
     this.doneResolve(result)
     if (!this._attached && this.timing.orphanTtlMs > 0 && Number.isFinite(this.timing.orphanTtlMs)) {
@@ -250,6 +253,11 @@ export class UnsolicitedTurn {
       }, this.timing.orphanTtlMs)
       this.orphanTimer.unref?.()
     }
+  }
+
+  private result(stopReason: string): PromptResult {
+    const usage = turnUsage(this.context, undefined)
+    return { stopReason, text: this.accumulatedText, ...(usage ? { usage } : {}) }
   }
 
   cancel(): void {
