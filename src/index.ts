@@ -608,7 +608,10 @@ export default Plugin.define({
         const stateFor = async (sessionID: string) => {
           const session = await ctx.session.get({ sessionID: sessionID as never }).catch(() => undefined)
           const providerID = session?.model?.providerID
-          return describeState(sessionID, providerID ? serverForProvider.get(providerID) : undefined)
+          const server = providerID ? serverForProvider.get(providerID) : undefined
+          // A conversation without a live ACP session still reports the mode stored for it.
+          if (server && manager.get(server)) await manager.loadSessionModes(server, sessionID)
+          return describeState(sessionID, server)
         }
         try {
           stateRpc = await ctx.rpc.register(AcpProviderRpc, {
