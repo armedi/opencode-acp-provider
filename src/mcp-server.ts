@@ -602,7 +602,11 @@ async function invokeTool(ctx: Ctx, sessionKey: string, tool: any, args: any, si
 /**
  * Assert the session's `question` permission. `permission.assert` takes no
  * signal, so an approval prompt still open when the request is cancelled is
- * rejected through the permission API, found by a marker in its metadata.
+ * closed through the permission API, found by a marker in its metadata. It is
+ * answered `once` rather than `reject`: OpenCode cascades a rejection to every
+ * pending request of the session with the same source, and this request has
+ * none, so a rejection would also refuse unrelated approvals. The cancelled
+ * request is ignored either way.
  */
 async function assertQuestion(ctx: Ctx, sessionKey: string, signal: AbortSignal) {
   if (signal.aborted) throw signal.reason ?? new Error("aborted")
@@ -627,7 +631,7 @@ async function assertQuestion(ctx: Ctx, sessionKey: string, signal: AbortSignal)
       const request = pending.find((entry) => entry?.metadata?.acpQuestion === marker)
       if (request) {
         await (ctx.permission as any)
-          .reply({ sessionID: sessionKey, requestID: request.id, decision: "reject", message: "The question was cancelled." })
+          .reply({ sessionID: sessionKey, requestID: request.id, decision: "once" })
           .catch(() => {})
       }
     }

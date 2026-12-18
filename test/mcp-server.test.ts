@@ -940,7 +940,7 @@ test("does not open a form when the session denies the question permission", asy
   }
 })
 
-test("rejects a pending question approval when the request is cancelled", async () => {
+test("closes only its own pending question approval when the request is cancelled", async () => {
   let posted = 0
   const forms = Bun.serve({
     port: 0,
@@ -949,18 +949,19 @@ test("rejects a pending question approval when the request is cancelled", async 
       return Response.json({ data: { id: "frm_never" } })
     },
   })
-  const pending: any[] = []
+  const pending: any[] = [{ id: "per_tool", sessionID: "ses_caller", action: "acp_tool", reject: () => {} }]
   const replies: any[] = []
   const ctx = context({
     permission: {
       assert: (input: any) =>
         new Promise<void>((_, reject) => {
-          pending.push({ id: "per_1", sessionID: input.sessionID, metadata: input.metadata, reject })
+          pending.push({ id: "per_1", sessionID: input.sessionID, metadata: input.metadata, resolve: () => {}, reject })
         }),
-      list: async () => pending.map(({ reject, ...request }) => request),
+      list: async () => pending.map(({ reject, resolve, ...request }) => request),
       reply: async (input: any) => {
         replies.push(input)
-        pending.find((request) => request.id === input.requestID)?.reject(new Error("rejected"))
+        const index = pending.findIndex((request) => request.id === input.requestID)
+        if (index >= 0) pending.splice(index, 1)
       },
     },
   })
@@ -974,12 +975,12 @@ test("rejects a pending question approval when the request is cancelled", async 
       { localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" } },
     ).catch((error) => error)
     await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(pending).toHaveLength(1)
+    expect(pending).toHaveLength(2)
     controller.abort(new Error("turn cancelled"))
     expect(String(await asking)).toContain("turn cancelled")
-    expect(replies).toEqual([
-      { sessionID: "ses_caller", requestID: "per_1", decision: "reject", message: "The question was cancelled." },
-    ])
+    // `once` closes this request alone; OpenCode would cascade a `reject` to the unrelated tool approval.
+    expect(replies).toEqual([{ sessionID: "ses_caller", requestID: "per_1", decision: "once" }])
+    expect(pending.map((request) => request.id)).toEqual(["per_tool"])
     expect(posted).toBe(0)
   } finally {
     forms.stop(true)
