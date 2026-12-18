@@ -201,7 +201,8 @@ function parseModes(value: unknown): AcpSessionModes | undefined {
       }]
     })
     : []
-  if (modes.length === 0) return undefined
+  // A resume may report only the current mode; the server's catalog fills in the rest.
+  if (modes.length === 0) return typeof currentModeId === "string" && currentModeId ? { currentModeId, availableModes: [] } : undefined
   return { ...(typeof currentModeId === "string" ? { currentModeId } : {}), availableModes: modes }
 }
 
