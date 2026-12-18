@@ -300,6 +300,19 @@ per location, not per model, so all agents' commands are visible at once; runnin
 provider fails with a message naming the agent to switch to. Set `"commands": false` to turn this
 off.
 
+### Session modes
+
+For an agent that reports session modes (`session/new` → `modes`), the plugin adds `/<server>:mode`:
+
+```text
+/claude:mode plan            Switch this conversation to the agent's "plan" mode (id or name, any case)
+/claude:mode                 Pick a mode from a form
+```
+
+The switch applies to the live ACP session and to any session the conversation opens later, overriding the
+server's `mode` option. Mode changes the agent makes itself (`current_mode_update`) are followed. The command
+is handled by the plugin, so it replaces an agent command of the same name.
+
 ## Agent processes
 
 One process per agent is shared by every OpenCode directory (Antigravity and any agent that takes
@@ -327,7 +340,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | `models` | `string[]` | Optional allowlist of model ids to expose. An agent without a model selector only exposes `default`. |
 | `model` | `string` | Default ACP model for the server. If the agent has no ACP model selector, omit this or use `default`. |
 | `effort` | `string` | Default ACP reasoning effort for sessions without a `#variant`, e.g. `low`, `medium`, or `high`. Per-model variants override this. |
-| `mode` | `string` | ACP session mode applied to pooled sessions, e.g. `accept-edits`, `auto`, or `plan`. |
+| `mode` | `string` | ACP session mode applied to pooled sessions, e.g. `accept-edits`, `auto`, or `plan`. `/<server>:mode` overrides it per conversation. |
 | `meta` | `object` | ACP `_meta` passed to `session/new`. |
 | `autoApprove` | `boolean` | Auto-approve `session/request_permission` requests. Defaults to `true`. When `false`, each request goes through OpenCode's permission prompt (action `acp_tool`) and requests without an OpenCode session are denied. A question encoded as a permission request is never auto-approved and is declined instead. |
 | `skills` | `boolean` | Expose OpenCode's skills through this agent's native skill discovery. Defaults to `true`. See [Skills](#skills). |
