@@ -640,17 +640,18 @@ export class AcpServerManager {
     // and replay the visible OpenCode conversation into the new ACP session.
     // Issue a fresh MCP bridge lease for the replacement ACP session so it
     // starts with its own lease before the old session releases its token.
-    const lease = catalog
-      ? await catalog.open().catch((error) => {
-          if (!sameScope) throw error
-          this.log("warn", `could not refresh MCP servers for ${state.config.id}: ${errorMessage(error)}`)
-          return undefined
-        })
-      : undefined
-    const sessionIdRef = { id: "" }
-    const callbacks = this.sessionCallbacks(state, poolKey, pooled.sessionKey, sessionIdRef)
+    // Mode switches from here on wait for the replacement, including while the MCP lease opens.
     this.replacing.add(poolKey)
     try {
+      const lease = catalog
+        ? await catalog.open().catch((error) => {
+            if (!sameScope) throw error
+            this.log("warn", `could not refresh MCP servers for ${state.config.id}: ${errorMessage(error)}`)
+            return undefined
+          })
+        : undefined
+      const sessionIdRef = { id: "" }
+      const callbacks = this.sessionCallbacks(state, poolKey, pooled.sessionKey, sessionIdRef)
       await this.replaceSession(state, pooled, selection, poolKey, catalog, lease, sessionIdRef, callbacks)
     } catch (error) {
       this.rejectPendingModes(pooled.server, pooled.key, error)
@@ -1155,8 +1156,10 @@ export class AcpServerManager {
             try {
               this.rejectPendingModes(input.server, input.key!, error)
               lease?.release()
-              if (session) {
-                // The agent drops a closed session, so a later turn must not try to resume it.
+              // An exited agent cannot close the session and may still resume it after a restart, so keep
+              // the association then; otherwise the agent drops the closed session and a later turn must not
+              // try to resume it.
+              if (session && client.alive) {
                 await this.forgetSession(storeKey)
                 await client.closeSession(session.sessionId, this).catch(() => {})
               }
@@ -1312,6 +1315,15 @@ export class AcpServerManager {
     return { ...(current ? { currentModeId: current } : {}), availableModes: [...state.modes.availableModes] }
   }
 
+  /**
+   * `sessionModes` after reading the conversation's stored mode choice, for callers that show the current
+   * mode before the conversation has opened an ACP session in this process.
+   */
+  async loadSessionModes(server: string, key: string): Promise<AcpSessionModes | undefined> {
+    await this.loadModeOverride(modeKey(server, key))
+    return this.sessionModes(server, key)
+  }
+
   /** A session for this conversation is opening or being replaced, so a mode switch must wait for it. */
   private hasNegotiating(server: string, key: string) {
     const prefix = `${server}\u0000${key}\u0000`
@@ -1421,24 +1433,26 @@ export class AcpServerManager {
     if (!known.some((mode) => mode.id === modeId)) {
       throw new Error(`${server} has no mode "${modeId}"; available: ${known.map((mode) => mode.id).join(", ")}`)
     }
-    if (this.hasNegotiating(server, key)) {
-      const k = modeKey(server, key)
-      const wait = new Promise<void>((resolve, reject) => {
+    const k = modeKey(server, key)
+    const outdated = () =>
+      this.pooledFor(server, key).filter((pooled) => clientModes(pooled.client, pooled.sessionId)?.currentModeId !== modeId)
+    const queued = () =>
+      new Promise<void>((resolve, reject) => {
         const queue = this.pendingModeApplies.get(k) ?? []
         queue.push({ modeId, resolve, reject })
         this.pendingModeApplies.set(k, queue)
       })
-      const live = this.pooledFor(server, key).filter(
-        (pooled) => clientModes(pooled.client, pooled.sessionId)?.currentModeId !== modeId,
-      )
-      await Promise.all([wait, ...live.map((pooled) => pooled.client.setMode(pooled.sessionId, modeId))])
+    if (this.hasNegotiating(server, key)) {
+      const wait = queued()
+      await Promise.all([wait, ...outdated().map((pooled) => pooled.client.setMode(pooled.sessionId, modeId))])
       return this.sessionModes(server, key)
     }
-    const live = this.pooledFor(server, key).filter(
-      (pooled) => clientModes(pooled.client, pooled.sessionId)?.currentModeId !== modeId,
-    )
-    await Promise.all(live.map((pooled) => pooled.client.setMode(pooled.sessionId, modeId)))
-    this.setModeOverride(modeKey(server, key), modeId)
+    await Promise.all(outdated().map((pooled) => pooled.client.setMode(pooled.sessionId, modeId)))
+    this.setModeOverride(k, modeId)
+    // A session that opened or replaced this one while the switch was in flight took the previous choice.
+    // The live session already acknowledged the switch, so a failing negotiation reports its own error.
+    if (this.hasNegotiating(server, key)) await queued().catch(() => {})
+    else await Promise.all(outdated().map((pooled) => pooled.client.setMode(pooled.sessionId, modeId)))
     return this.sessionModes(server, key)
   }
 
