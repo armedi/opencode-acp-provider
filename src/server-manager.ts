@@ -1155,7 +1155,11 @@ export class AcpServerManager {
             try {
               this.rejectPendingModes(input.server, input.key!, error)
               lease?.release()
-              if (session) await client.closeSession(session.sessionId, this).catch(() => {})
+              if (session) {
+                // The agent drops a closed session, so a later turn must not try to resume it.
+                await this.forgetSession(storeKey)
+                await client.closeSession(session.sessionId, this).catch(() => {})
+              }
             } finally {
               this.failedNegotiations.delete(poolKey)
             }
