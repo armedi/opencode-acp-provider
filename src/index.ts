@@ -297,10 +297,12 @@ export default Plugin.define({
           // A pool of a server the conversation has since left must not overwrite its current state.
           const session = await ctx.session.get({ sessionID: key as never }).catch(() => undefined)
           const providerID = session?.model?.providerID
-          if (providerID && serverForProvider.get(providerID) !== server) return
+          if (session && (!providerID || serverForProvider.get(providerID) !== server)) return
           // Before the conversation reconnects, its mode is the stored choice.
           await manager.loadSessionModes(server, key).catch(() => undefined)
-          await stateRpc.events
+          const rpc = stateRpc
+          if (disposed || !rpc) return
+          await rpc.events
             .emit("stateChanged", describeState(key, server) as unknown as Readonly<Record<string, unknown>>)
             .catch(() => {})
         })
