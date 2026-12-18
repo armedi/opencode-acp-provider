@@ -1299,7 +1299,8 @@ export class AcpServerManager {
 
   private recordModes(state: AcpServerState, client: AcpClient, sessionId: string) {
     const modes = clientModes(client, sessionId)
-    if (!modes) return
+    // A session that only reported its current mode says nothing about the catalog.
+    if (!modes?.availableModes.length) return
     const changed = state.modes?.availableModes.map((mode) => mode.id).join() !== modes.availableModes.map((mode) => mode.id).join()
     state.modes = { availableModes: modes.availableModes }
     // The mode command is listed only for agents with modes.
@@ -1316,11 +1317,15 @@ export class AcpServerManager {
    * another session plus the mode this conversation will start in.
    */
   sessionModes(server: string, key: string): AcpSessionModes | undefined {
+    const state = this.get(server)
     for (const pooled of this.pooledFor(server, key)) {
       const modes = clientModes(pooled.client, pooled.sessionId)
-      if (modes) return modes
+      if (modes?.availableModes.length) return modes
+      // A resumed session can report its current mode without the catalog; the server's catalog fills in.
+      if (modes?.currentModeId && state?.modes) {
+        return { currentModeId: modes.currentModeId, availableModes: [...state.modes.availableModes] }
+      }
     }
-    const state = this.get(server)
     if (!state?.modes) return undefined
     const current = this.modeOverrides.get(modeKey(server, key)) ?? state.config.mode
     return { ...(current ? { currentModeId: current } : {}), availableModes: [...state.modes.availableModes] }
@@ -1333,8 +1338,10 @@ export class AcpServerManager {
   async loadSessionModes(server: string, key: string): Promise<AcpSessionModes | undefined> {
     const k = modeKey(server, key)
     // An open session reports its own mode, and without a store there is nothing to read.
+    // A read does not wait behind a session that is still opening; `loadModeOverride` never replaces a
+    // choice made meanwhile.
     if (this.sessions && !this.modeOverridesLoaded.has(k) && !this.pooledFor(server, key).length) {
-      await this.runControl(k, () => this.loadModeOverride(k))
+      await this.loadModeOverride(k)
     }
     return this.sessionModes(server, key)
   }
@@ -1376,13 +1383,19 @@ export class AcpServerManager {
   }
 
   /** The conversation's explicit mode choice, read from the session store after a restart. */
-  /** Call inside the conversation's control queue. */
+  /**
+   * Safe outside the control queue: it only fills a conversation with no choice yet, and `setModeOverride`
+   * marks the conversation loaded before it writes.
+   */
   private async loadModeOverride(k: string) {
     if (this.modeOverridesLoaded.has(k) || !this.sessions) return this.modeOverrides.get(k)
     try {
       const stored = await this.sessions.get(storedModeKey(k))
-      this.modeOverridesLoaded.add(k)
-      if (stored && !this.modeOverrides.has(k)) this.modeOverrides.set(k, stored)
+      // A choice set or cleared while this read was out is newer than what it read.
+      if (!this.modeOverridesLoaded.has(k)) {
+        this.modeOverridesLoaded.add(k)
+        if (stored && !this.modeOverrides.has(k)) this.modeOverrides.set(k, stored)
+      }
     } catch (error) {
       // Not marked loaded, so the next control step reads it again.
       this.log("warn", `could not read a stored ACP mode: ${errorMessage(error)}`)
@@ -1966,9 +1979,12 @@ async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefi
   }
 }
 
-/** The agent answered the request with an error, as opposed to a timeout, cancel, or exit. */
+/**
+ * The agent answered the request with an error, as opposed to a timeout, cancel, or exit. An unknown-session
+ * code counts too: only agents send it, and an `AcpClient` from an older plugin build marks nothing.
+ */
 function agentRefused(error: unknown): error is AcpError {
-  return isAcpError(error) && error.fromAgent === true
+  return isAcpError(error) && (error.fromAgent === true || error.code === ACP_UNKNOWN_SESSION)
 }
 
 /** Whether two advertised command lists are the same, so a rebuild can be skipped. */
