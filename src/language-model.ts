@@ -199,16 +199,19 @@ export function usageOf(usage: any) {
   const input = count(usage?.prompt_tokens)
   const output = count(usage?.completion_tokens)
   const rawCacheRead = count(usage?.prompt_tokens_details?.cached_tokens)
+  const rawCacheWrite = count(usage?.prompt_tokens_details?.cache_write_tokens)
   const rawReasoning = count(usage?.completion_tokens_details?.reasoning_tokens)
-  // Drop inconsistent breakdowns so noCache + cacheRead never exceeds prompt_tokens.
+  // Drop inconsistent breakdowns so noCache + cacheRead + cacheWrite never exceeds prompt_tokens.
   const cacheRead = input !== undefined && rawCacheRead !== undefined && rawCacheRead <= input ? rawCacheRead : undefined
+  const cacheWrite =
+    input !== undefined && rawCacheWrite !== undefined && (cacheRead ?? 0) + rawCacheWrite <= input ? rawCacheWrite : undefined
   const reasoning = output !== undefined && rawReasoning !== undefined && rawReasoning <= output ? rawReasoning : undefined
   return {
     inputTokens: {
       total: input,
-      noCache: input !== undefined && cacheRead !== undefined ? input - cacheRead : input,
+      noCache: input !== undefined ? input - (cacheRead ?? 0) - (cacheWrite ?? 0) : undefined,
       cacheRead,
-      cacheWrite: undefined,
+      cacheWrite,
     },
     outputTokens: {
       total: output,
