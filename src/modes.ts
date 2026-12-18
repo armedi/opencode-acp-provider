@@ -137,6 +137,7 @@ async function pickModeViaHttpForm(
       body: JSON.stringify(modeFormBody(agent, modes)),
       signal: controller.signal,
     }).catch(() => undefined)
+    if (controller.signal.aborted) return { status: "dismissed" }
     if (!created?.ok) return { status: "unsupported" }
     const form = ((await created.json().catch(() => undefined)) as any)?.data
     if (typeof form?.id !== "string" || !form.id) return { status: "unsupported" }

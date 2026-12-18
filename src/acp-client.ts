@@ -980,10 +980,14 @@ export class AcpClient {
     return result
   }
 
-  async setMode(sessionId: string, modeId: string) {
-    const result = await this.request("session/set_mode", { sessionId, modeId })
+  async setMode(sessionId: string, modeId: string, owner?: object) {
     const session = this.sessions.get(sessionId)
-    if (session?.modes) session.modes = { ...session.modes, currentModeId: modeId }
+    if (session && !this.matchesOwner(session, owner)) throw new AcpError("ACP session is owned by another client", -32003)
+    const result = await this.request("session/set_mode", { sessionId, modeId })
+    // Another owner may have taken the session over while the request was out.
+    if (session?.modes && this.sessions.get(sessionId) === session) {
+      session.modes = { ...session.modes, currentModeId: modeId }
+    }
     return result
   }
 
