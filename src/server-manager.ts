@@ -708,6 +708,9 @@ export class AcpServerManager {
     pooled.history = "fresh"
     pooled.selection = selection
     pooled.mcpScope = catalog?.scope
+    // The fresh session has its own context and mode; the old session's usage no longer applies.
+    this.contextUsage.delete(modeKey(pooled.server, pooled.key))
+    this.onSessionState?.(pooled.server, pooled.key)
     pooled.backgroundTools.clear()
     pooled.backgroundProcesses.clear()
     if (lease) {
@@ -1429,6 +1432,8 @@ export class AcpServerManager {
       await Promise.all(outdated.map((pooled) => pooled.client.setMode(pooled.sessionId, modeId, this)))
       this.assertLive()
       await this.setModeOverride(k, modeId)
+      // Once, after every open session and the stored choice agree.
+      this.onSessionState?.(server, key)
       return this.sessionModes(server, key)
     })
   }

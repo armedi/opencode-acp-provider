@@ -278,6 +278,7 @@ export default Plugin.define({
     }
 
     let stateRpc: Awaited<ReturnType<typeof ctx.rpc.register<typeof AcpProviderRpc>>> | undefined
+    const stateEmits = new Map<string, Promise<void>>()
     const describeState = (sessionID: string, server: string | undefined): AcpSessionState => {
       const state = server ? manager.get(server) : undefined
       if (!server || !state) {
@@ -289,9 +290,24 @@ export default Plugin.define({
     manager = new AcpServerManager({
       onSessionState: (server, key) => {
         if (disposed || !stateRpc) return
-        void stateRpc.events
-          .emit("stateChanged", describeState(key, server) as unknown as Readonly<Record<string, unknown>>)
-          .catch(() => {})
+        // Chained per conversation so events keep their order across the async checks below.
+        const previous = stateEmits.get(key) ?? Promise.resolve()
+        const next = previous.then(async () => {
+          if (disposed || !stateRpc) return
+          // A pool of a server the conversation has since left must not overwrite its current state.
+          const session = await ctx.session.get({ sessionID: key as never }).catch(() => undefined)
+          const providerID = session?.model?.providerID
+          if (providerID && serverForProvider.get(providerID) !== server) return
+          // Before the conversation reconnects, its mode is the stored choice.
+          await manager.loadSessionModes(server, key).catch(() => undefined)
+          await stateRpc.events
+            .emit("stateChanged", describeState(key, server) as unknown as Readonly<Record<string, unknown>>)
+            .catch(() => {})
+        })
+        stateEmits.set(key, next)
+        void next.finally(() => {
+          if (stateEmits.get(key) === next) stateEmits.delete(key)
+        })
       },
       servers,
       defaultCwd: ctx.location.directory,
