@@ -51,6 +51,8 @@ let nextRequest = 1000
 
 const runningTurns = new Map()
 
+const closedSessions = new Set()
+
 function argument(name) {
   const index = process.argv.indexOf(name)
   return index >= 0 ? process.argv[index + 1] : undefined
@@ -277,11 +279,24 @@ function handle(message) {
       if (argument("--reject-mode") && message.params?.modeId === argument("--reject-mode")) {
         return send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: `mode ${message.params.modeId} rejected` } })
       }
+      if (argument("--delay-set-mode") && message.params?.modeId === argument("--delay-set-mode")) {
+        return setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: {} }), Number(argument("--set-mode-delay") ?? 150))
+      }
       return send({ jsonrpc: "2.0", id: message.id, result: {} })
     case "session/close":
+      if (argument("--delay-close")) {
+        // The agent forgets the session only when the late close lands, even if it was loaded again meanwhile.
+        return setTimeout(() => {
+          closedSessions.add(message.params?.sessionId)
+          send({ jsonrpc: "2.0", id: message.id, result: {} })
+        }, Number(argument("--delay-close")))
+      }
       return send({ jsonrpc: "2.0", id: message.id, result: {} })
     case "session/prompt": {
       const sessionId = message.params?.sessionId
+      if (closedSessions.has(sessionId)) {
+        return send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: `unknown session ${sessionId}` } })
+      }
       const text = (message.params?.prompt ?? [])
         .filter((block) => block?.type === "text")
         .map((block) => block.text)

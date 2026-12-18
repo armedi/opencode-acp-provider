@@ -104,6 +104,7 @@ function manager(
     onSessionState?: (server: string, key: string) => void
     unsolicitedTiming?: UnsolicitedTimingOptions
     discoverCommands?: boolean
+    mode?: string
   } = {},
 ) {
   const instance = new AcpServerManager({
@@ -112,6 +113,7 @@ function manager(
         id: "fake",
         command: [process.execPath, agent, ...(options.agentArgs ?? [])],
         autoApprove: true,
+        ...(options.mode ? { mode: options.mode } : {}),
       },
     ],
     defaultCwd: options.defaultCwd ?? tmpdir(),
@@ -1355,6 +1357,109 @@ test("rejects a queued mode switch when the session fails to open before session
     const [turnResult, modeResult] = await Promise.allSettled([turn, mode])
     expect(turnResult.status === "rejected" && String(turnResult.reason)).toContain("lease failed")
     expect(modeResult.status === "rejected" && String(modeResult.reason)).toContain("lease failed")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("keeps an explicit mode choice over the server default after a restart", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { sessionStore } = store()
+  const options = {
+    defaultCwd: dir,
+    sessions: sessionStore,
+    mode: "acceptEdits",
+    agentArgs: ["--modes", "--sessions-file", sessionsFile, "--rpc-log", rpcLog],
+  }
+  const first = manager(options)
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+  await rm(rpcLog, { force: true })
+
+  const second = manager(options)
+  try {
+    await second.instance.initialize()
+    await second.instance.run({ server: "fake", prompt: { fresh: "fresh", reused: "resumed" }, key: "chat", sessionKey: "chat" })
+    const setModes = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/set_mode")
+    expect(setModes.map((request) => request.params?.modeId)).not.toContain("acceptEdits")
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a mode switch during an MCP scope replacement reaches the replacement session", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  let scope: string | undefined
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-set-mode", "plan", "--rpc-log", rpcLog],
+    mcp: {
+      async prepare() {
+        return {
+          scope,
+          async open() {
+            return { servers: [], release() {} }
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await instance.setSessionMode("fake", "chat", "plan")
+    scope = "review"
+    const turn = instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat" })
+    // The replacement is applying `plan`, which the agent answers slowly.
+    expect(
+      await until(async () =>
+        (await rpcRequests(rpcLog)).filter((request) => request.method === "session/set_mode").length >= 2,
+      ),
+    ).toBe(true)
+    await instance.setSessionMode("fake", "chat", "acceptEdits")
+    expect((await turn).text).toBe("got:second")
+
+    const requests = await rpcRequests(rpcLog)
+    const prompt = requests.filter((request) => request.method === "session/prompt").at(-1)!
+    const lastSet = requests
+      .slice(0, requests.indexOf(prompt))
+      .filter((request) => request.method === "session/set_mode" && request.params?.sessionId === prompt.params?.sessionId)
+      .at(-1)
+    expect(lastSet?.params?.modeId).toBe("acceptEdits")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("acceptEdits")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("a turn during a failed session's close waits for it instead of resuming the closing session", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const { instance } = manager({
+    defaultCwd: dir,
+    sessions: sessionStore,
+    agentArgs: ["--modes", "--reject-mode", "plan", "--delay-close", "200", "--sessions-file", sessionsFile],
+  })
+  try {
+    await instance.initialize()
+    await instance.setSessionMode("fake", "chat", "plan")
+    const first = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(80)
+    const second = instance.run({ server: "fake", prompt: { fresh: "second", reused: "second" }, key: "chat", sessionKey: "chat" })
+    const [firstResult, secondResult] = await Promise.allSettled([first, second])
+    expect(firstResult.status === "rejected" && String(firstResult.reason)).toContain("mode plan rejected")
+    if (secondResult.status === "rejected") expect(String(secondResult.reason)).toContain("mode plan rejected")
+    else expect(secondResult.value.text).toBe("got:second")
+
+    const third = await instance.run({ server: "fake", prompt: { fresh: "third", reused: "third" }, key: "chat", sessionKey: "chat" })
+    expect(third.text).toBe("got:third")
   } finally {
     await instance.stop()
   }
