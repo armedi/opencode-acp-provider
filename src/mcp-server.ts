@@ -439,6 +439,11 @@ export async function createMcpServer(options: McpServerOptions): Promise<McpSer
 
 class QuestionFormError extends Error {}
 
+const FORM_POLL_MS = 300
+const MAX_FORM_POLL_FAILURES = 10
+/** How long a cancelled question keeps looking for its approval request to close it. */
+const APPROVAL_CLEANUP_MS = 2_000
+
 function questionFields(questions: any[]) {
   return questions.map((question, index) => ({
     key: `q${index}`,
@@ -494,45 +499,78 @@ async function askViaForm(
   }
   const endpoint = `${base}/api/session/${encodeURIComponent(sessionKey)}/form`
 
-  const created = await fetch(endpoint, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ title: "Questions", metadata: { kind: "question" }, fields: questionFields(questions) }),
-    signal,
-  }).catch((error) => {
+  const aborted = () => signal.reason ?? new Error("aborted")
+  if (signal.aborted) throw aborted()
+  let created: Response
+  try {
+    created = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ title: "Questions", metadata: { kind: "question" }, fields: questionFields(questions) }),
+      signal,
+    })
+  } catch (error) {
+    // A cancelled request is not an unavailable API: no fallback to the builtin tool.
+    if (signal.aborted) throw aborted()
     throw new QuestionFormError(errorMessage(error))
-  })
+  }
   if (!created.ok) {
     const detail = await created.text().catch(() => "")
     throw new QuestionFormError(`form API returned ${created.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`)
   }
   const form = ((await created.json().catch(() => undefined)) as any)?.data
-  if (!form?.id) throw new QuestionFormError("form API did not return a form id")
+  if (!form?.id) {
+    if (signal.aborted) throw aborted()
+    throw new QuestionFormError("form API did not return a form id")
+  }
 
   const formEndpoint = `${endpoint}/${encodeURIComponent(form.id)}`
+  // The form closed on its own (answered, dismissed or gone), so there is nothing to cancel.
+  let settled = false
+  let pollFailures = 0
   try {
     while (true) {
-      if (signal.aborted) throw signal.reason ?? new Error("aborted")
-      const response = await fetch(formEndpoint, { headers, signal })
+      if (signal.aborted) throw aborted()
+      let response: Response
+      try {
+        response = await fetch(formEndpoint, { headers, signal })
+      } catch (error) {
+        if (signal.aborted) throw aborted()
+        // One failed poll must not close a form the user is still filling in.
+        if (++pollFailures >= MAX_FORM_POLL_FAILURES) throw error
+        log?.("warn", `question form poll failed: ${errorMessage(error)}`)
+        await sleep(FORM_POLL_MS, signal)
+        continue
+      }
+      pollFailures = 0
       if (response.ok) {
         const detail = ((await response.json().catch(() => undefined)) as any)?.data
         const state = detail?.state
-        if (state?.status === "answered") return answeredQuestions(questions, state.answer ?? {})
-        if (state?.status === "cancelled") throw new Error(state.message || "The user dismissed this question")
+        if (state?.status === "answered") {
+          settled = true
+          return answeredQuestions(questions, state.answer ?? {})
+        }
+        if (state?.status === "cancelled") {
+          settled = true
+          throw new Error(state.message || "The user dismissed this question")
+        }
       } else if (response.status === 404) {
+        settled = true
         throw new Error("The question form was closed")
       } else {
         log?.("warn", `question form poll returned ${response.status}`)
       }
-      await sleep(300, signal)
+      await sleep(FORM_POLL_MS, signal)
     }
   } catch (error) {
-    await fetch(formEndpoint, {
-      method: "DELETE",
-      headers,
-      body: JSON.stringify({ message: "The question was cancelled because the request was interrupted." }),
-      signal: AbortSignal.timeout(2_000),
-    }).catch(() => {})
+    if (!settled) {
+      await fetch(formEndpoint, {
+        method: "DELETE",
+        headers,
+        body: JSON.stringify({ message: "The question was cancelled because the request was interrupted." }),
+        signal: AbortSignal.timeout(2_000),
+      }).catch(() => {})
+    }
     throw error
   }
 }
@@ -622,22 +660,37 @@ async function assertQuestion(ctx: Ctx, sessionKey: string, signal: AbortSignal)
     onAbort = () => reject(signal.reason ?? new Error("aborted"))
     signal.addEventListener("abort", onAbort, { once: true })
   })
+  let assertSettled = false
+  asserted.then(
+    () => (assertSettled = true),
+    () => (assertSettled = true),
+  )
   try {
     await Promise.race([asserted, aborted])
   } catch (error) {
-    if (signal.aborted) {
-      asserted.catch(() => {})
-      const pending = ((await (ctx.permission as any).list?.({ sessionID: sessionKey }).catch(() => [])) ?? []) as any[]
-      const request = pending.find((entry) => entry?.metadata?.acpQuestion === marker)
-      if (request) {
-        await (ctx.permission as any)
-          .reply({ sessionID: sessionKey, requestID: request.id, decision: "once" })
-          .catch(() => {})
-      }
-    }
+    if (signal.aborted) await closeApproval(ctx, sessionKey, marker, () => assertSettled)
     throw error
   } finally {
     signal.removeEventListener("abort", onAbort)
+  }
+}
+
+/**
+ * Close the approval request tagged with `marker`. A cancel can arrive before OpenCode has registered
+ * the request, so keep looking briefly until it appears or the assertion settles on its own.
+ */
+async function closeApproval(ctx: Ctx, sessionKey: string, marker: string, settled: () => boolean) {
+  const permission = ctx.permission as any
+  if (typeof permission.list !== "function" || typeof permission.reply !== "function") return
+  const deadline = Date.now() + APPROVAL_CLEANUP_MS
+  while (!settled() && Date.now() < deadline) {
+    const pending = ((await permission.list({ sessionID: sessionKey }).catch(() => [])) ?? []) as any[]
+    const request = pending.find((entry) => entry?.metadata?.acpQuestion === marker)
+    if (request) {
+      await permission.reply({ sessionID: sessionKey, requestID: request.id, decision: "once" }).catch(() => {})
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50))
   }
 }
 
@@ -650,15 +703,18 @@ async function askUser(
   signal: AbortSignal,
   localService?: LocalServiceSource,
   log?: LogFn,
+  approved = false,
 ) {
   const service = typeof localService === "function" ? await localService() : localService
   if (service) {
     // The HTTP form route skips the session's tool policy, which the builtin tool applies itself.
-    try {
-      await assertQuestion(ctx, sessionKey, signal)
-    } catch (error) {
-      if (signal.aborted) throw error
-      throw new QuestionDeniedError(errorMessage(error))
+    if (!approved) {
+      try {
+        await assertQuestion(ctx, sessionKey, signal)
+      } catch (error) {
+        if (signal.aborted) throw error
+        throw new QuestionDeniedError(errorMessage(error))
+      }
     }
     try {
       return await askViaForm(ctx, service, sessionKey, args, signal, log)
@@ -680,10 +736,24 @@ export async function askQuestions(
   sessionKey: string,
   questions: unknown[],
   signal: AbortSignal,
-  options: { localService?: LocalServiceSource; log?: LogFn } = {},
+  options: {
+    localService?: LocalServiceSource
+    log?: LogFn
+    /** The session's `question` permission was already granted for this request, e.g. on an earlier attempt. */
+    approved?: boolean
+  } = {},
 ): Promise<string[][]> {
   const builtin = findTool(await ctx.tool.list().catch(() => []), "question")
-  const result = await askUser(ctx, sessionKey, builtin, { questions }, signal, options.localService, options.log)
+  const result = await askUser(
+    ctx,
+    sessionKey,
+    builtin,
+    { questions },
+    signal,
+    options.localService,
+    options.log,
+    options.approved,
+  )
   const answers = result?.output?.answers ?? result?.metadata?.answers
   if (!Array.isArray(answers)) throw new Error("The question returned no answers")
   return answers.map((answer: unknown) => (Array.isArray(answer) ? answer.map(String) : []))

@@ -451,6 +451,17 @@ function handle(message) {
         }, 40)
         return
       }
+      if (/\belicit-and-leave\b/i.test(text)) {
+        // Asks, then ends the turn without waiting for the answer.
+        void ask("elicitation/create", {
+          sessionId,
+          mode: "form",
+          message: "Still there?",
+          requestedSchema: { type: "object", properties: { ok: { type: "boolean", title: "Still there?" } } },
+        })
+        setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } }), 30)
+        return
+      }
       if (/\belicit\b/i.test(text)) {
         // Mirrors Antigravity 1.6's `ask_question` form, captured from `agy acp`.
         void (async () => {

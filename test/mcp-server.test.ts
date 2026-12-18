@@ -987,6 +987,133 @@ test("closes only its own pending question approval when the request is cancelle
   }
 })
 
+const oneQuestion = [{ header: "Q", question: "Proceed?", options: [{ label: "Yes", description: "" }] }]
+
+test("a cancel while the form is being created does not fall back to the builtin tool", async () => {
+  const controller = new AbortController()
+  const forms = Bun.serve({
+    port: 0,
+    fetch: async () => {
+      controller.abort(new Error("turn cancelled"))
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      return Response.json({ data: { id: "frm_late" } })
+    },
+  })
+  let builtinRuns = 0
+  const ctx = context({
+    permission: { assert: async () => {} },
+    tool: {
+      list: async () => [
+        {
+          name: "question",
+          execute: async () => {
+            builtinRuns += 1
+            return { output: { answers: [["Yes"]] } }
+          },
+        },
+      ],
+    },
+  })
+  try {
+    const error = await askQuestions(ctx, "ses_caller", oneQuestion, controller.signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    }).catch((e) => e)
+    expect(String(error)).toContain("turn cancelled")
+    expect(builtinRuns).toBe(0)
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("keeps the form open through a failed poll and does not cancel a form that closed itself", async () => {
+  let polls = 0
+  let deletes = 0
+  const forms = Bun.serve({
+    port: 0,
+    fetch: (request) => {
+      if (request.method === "POST") return Response.json({ data: { id: "frm_flaky" } })
+      if (request.method === "DELETE") {
+        deletes += 1
+        return Response.json({ data: {} })
+      }
+      polls += 1
+      if (polls === 1) return new Response("busy", { status: 503 })
+      return Response.json({ data: { state: { status: "cancelled", message: "dismissed" } } })
+    },
+  })
+  const ctx = context({ permission: { assert: async () => {} } })
+  try {
+    const error = await askQuestions(ctx, "ses_caller", oneQuestion, new AbortController().signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    }).catch((e) => e)
+    expect(String(error)).toContain("dismissed")
+    expect(polls).toBe(2)
+    expect(deletes).toBe(0)
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("closes an approval that is registered only after the cancel", async () => {
+  const forms = Bun.serve({ port: 0, fetch: () => Response.json({ data: { id: "frm_never" } }) })
+  const pending: any[] = []
+  const replies: any[] = []
+  const controller = new AbortController()
+  const ctx = context({
+    permission: {
+      assert: (input: any) =>
+        new Promise<void>((resolve) => {
+          // OpenCode registers the request a moment after the call.
+          setTimeout(() => pending.push({ id: "per_late", sessionID: input.sessionID, metadata: input.metadata, resolve }), 100)
+        }),
+      list: async () => pending.map(({ resolve, ...request }) => request),
+      reply: async (input: any) => {
+        replies.push(input)
+        pending.find((request) => request.id === input.requestID)?.resolve()
+      },
+    },
+  })
+  try {
+    const asking = askQuestions(ctx, "ses_caller", oneQuestion, controller.signal, {
+      localService: { url: `http://127.0.0.1:${forms.port}`, password: "secret" },
+    }).catch((e) => e)
+    // Cancel after the approval was requested but before OpenCode registered it.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    controller.abort(new Error("turn cancelled"))
+    expect(String(await asking)).toContain("turn cancelled")
+    expect(replies).toEqual([{ sessionID: "ses_caller", requestID: "per_late", decision: "once" }])
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("an approved request skips the permission check when asked again", async () => {
+  const forms = Bun.serve({
+    port: 0,
+    fetch: (request) =>
+      request.method === "POST"
+        ? Response.json({ data: { id: "frm_again" } })
+        : Response.json({ data: { state: { status: "answered", answer: { q0: "Yes" } } } }),
+  })
+  let asserts = 0
+  const ctx = context({
+    permission: {
+      assert: async () => {
+        asserts += 1
+      },
+    },
+  })
+  try {
+    const localService = { url: `http://127.0.0.1:${forms.port}`, password: "secret" }
+    const signal = new AbortController().signal
+    await askQuestions(ctx, "ses_caller", oneQuestion, signal, { localService })
+    await askQuestions(ctx, "ses_caller", oneQuestion, signal, { localService, approved: true })
+    expect(asserts).toBe(1)
+  } finally {
+    forms.stop(true)
+  }
+})
+
 test("launches the stdio bridge without /usr/bin/env on Windows", () => {
   expect(bridgeCommand(undefined, "/b.mjs", "linux")).toEqual({ command: "/usr/bin/env", args: ["node", "/b.mjs"] })
   expect(bridgeCommand("/opt/node", "/b.mjs", "darwin")).toEqual({ command: "/opt/node", args: ["/b.mjs"] })

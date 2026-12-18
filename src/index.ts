@@ -314,9 +314,19 @@ export default Plugin.define({
         return true
       },
       requestElicitation: async ({ server, sessionKey, request, signal }) => {
+        // Asking again after an invalid answer is the same question; do not ask for approval again.
+        let approved = false
         const result = await answerElicitation(
           request,
-          (questions, abort) => askQuestions(ctx, sessionKey, questions, abort, { localService: () => readLocalService(), log }),
+          async (questions, abort) => {
+            const answers = await askQuestions(ctx, sessionKey, questions, abort, {
+              localService: () => readLocalService(),
+              log,
+              approved,
+            })
+            approved = true
+            return answers
+          },
           signal,
         )
         log("debug", `ACP elicitation from ${server} for ${sessionKey}: ${result.action}`)

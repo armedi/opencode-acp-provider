@@ -66,8 +66,27 @@ const MAX_ATTEMPTS = 3
 const FORMATS: Record<string, (text: string) => boolean> = {
   email: (text) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text),
   uri: (text) => URL.canParse(text),
-  date: (text) => /^\d{4}-\d{2}-\d{2}$/.test(text) && !Number.isNaN(Date.parse(text)),
-  "date-time": (text) => /^\d{4}-\d{2}-\d{2}T/.test(text) && !Number.isNaN(Date.parse(text)),
+  date: (text) => /^\d{4}-\d{2}-\d{2}$/.test(text) && isCalendarDate(text),
+  "date-time": (text) =>
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i.test(text) &&
+    isCalendarDate(text.slice(0, 10)) &&
+    !Number.isNaN(Date.parse(text)),
+}
+
+/** `Date.parse` rolls 2025-02-31 over to March, so check the parts survive the round trip. */
+function isCalendarDate(text: string) {
+  const date = new Date(`${text}T00:00:00Z`)
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === text
+}
+
+/** Schema keywords that constrain a value in ways a free-text or choice question cannot show. */
+const UNSUPPORTED_KEYWORDS = ["oneOf", "anyOf", "allOf", "not", "enum", "const"]
+
+/** A plain string schema: free text with at most the length and format rules the adapter checks. */
+function readPlainText(schema: Record<string, any> | undefined): TextRules | undefined {
+  if (!schema || (schema.type !== "string" && schema.type !== undefined)) return undefined
+  if (UNSUPPORTED_KEYWORDS.some((keyword) => schema[keyword] !== undefined)) return undefined
+  return readTextRules(schema)
 }
 
 function record(value: unknown): Record<string, any> | undefined {
@@ -153,8 +172,8 @@ function readField(key: string, schema: Record<string, any>, required: boolean):
   }
   const choices = readChoices(schema)
   if (choices) return { ...base, multiple: false, choices }
-  if (schema.type !== "string" && schema.type !== undefined) return undefined
-  const text = readTextRules(schema)
+  // Choice keywords the adapter could not read must not degrade into unconstrained text.
+  const text = readPlainText(schema)
   return text ? { ...base, multiple: false, choices: [], text } : undefined
 }
 
@@ -200,27 +219,30 @@ export function readElicitationForm(request: AcpElicitationRequest): Elicitation
   const required = new Set(Array.isArray(schema?.required) ? schema.required.filter((key: unknown) => typeof key === "string") : [])
 
   const keys = Object.keys(properties)
-  const companions = new Set(
-    keys.filter((key) => key.endsWith(OTHER_SUFFIX) && keys.includes(key.slice(0, -OTHER_SUFFIX.length))),
-  )
-  const fields: Field[] = []
+  const read = new Map<string, Field>()
   for (const key of keys) {
-    if (companions.has(key)) continue
     const property = record(properties[key])
     const field = property && readField(key, property, required.has(key))
     if (!field) return undefined
-    const otherKey = `${key}${OTHER_SUFFIX}`
-    if (companions.has(otherKey) && field.choices.length) {
-      const otherText = readTextRules(record(properties[otherKey]) ?? {})
-      if (!otherText) return undefined
-      field.otherKey = otherKey
-      field.otherText = otherText
-    }
-    fields.push(field)
+    read.set(key, field)
   }
+  // `<key>_other` is the free-form answer to a choice question only when it is plain text; anything
+  // else, or one next to a free-text question, stays a question of its own.
+  const companions = new Set<string>()
+  for (const [key, field] of read) {
+    const otherKey = `${key}${OTHER_SUFFIX}`
+    const other = read.get(otherKey)
+    if (!field.choices.length || !other || other.choices.length) continue
+    const otherText = readPlainText(record(properties[otherKey]))
+    if (!otherText) continue
+    // A required companion would demand the free-form answer even when a choice was picked.
+    if (required.has(otherKey)) return undefined
+    field.otherKey = otherKey
+    field.otherText = otherText
+    companions.add(otherKey)
+  }
+  const fields = [...read.values()].filter((field) => !companions.has(field.key))
   if (!fields.length) return undefined
-  // A required companion would demand the free-form answer even when a choice was picked.
-  if ([...companions].some((key) => required.has(key))) return undefined
   if (fields.every((field) => questionOrder(field.key) !== undefined)) {
     fields.sort((a, b) => questionOrder(a.key)! - questionOrder(b.key)!)
   }
@@ -253,10 +275,16 @@ export function readElicitationForm(request: AcpElicitationRequest): Elicitation
         if (problem) found.push(problem)
         return
       }
-      // Antigravity reads the companion text as the answer when no option fits.
+      // Without a companion, typed text has nowhere to go, so it must not be dropped silently.
+      if (!field.otherKey && typed) {
+        found.push(`${label}: pick one of the options`)
+        return
+      }
+      // Antigravity reads the companion text as the answer when no option fits, but a required field
+      // still needs its own value.
       const other = field.otherKey ? typed : ""
-      if (!chosen.length && !other) {
-        if (field.required) found.push(`${label}: ${typed ? "pick one of the options" : "is required"}`)
+      if (!chosen.length && (field.required || !other)) {
+        if (field.required) found.push(`${label}: ${other ? "pick one of the options" : "is required"}`)
         return
       }
       if (!field.multiple && chosen.length > 1) found.push(`${label}: pick only one option`)

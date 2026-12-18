@@ -169,6 +169,26 @@ test("cancels an open elicitation when the turn is interrupted", async () => {
   }
 })
 
+test("cancels an open elicitation when the agent ends its turn without waiting", async () => {
+  const acp = client({ elicitation: true })
+  let aborted = false
+  try {
+    const session = await acp.newSession(tmpdir(), {
+      requestElicitation: (_request, signal) =>
+        new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            aborted = true
+            resolve({ action: "cancel" })
+          })
+        }),
+    })
+    await acp.prompt(session.sessionId, "elicit-and-leave")
+    expect(aborted).toBe(true)
+  } finally {
+    await acp.stop()
+  }
+})
+
 test("stop rejects a turn that is still running", async () => {
   const acp = client({ promptTimeoutMs: 0 })
   const session = await acp.newSession(tmpdir())

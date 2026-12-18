@@ -179,6 +179,55 @@ describe("readElicitationForm", () => {
     expect(readElicitationForm({ requestedSchema: { properties: { n: { type: "number" } } } })).toBeUndefined()
     expect(readElicitationForm({ requestedSchema: { properties: { o: { type: "object" } } } })).toBeUndefined()
   })
+
+  test("declines choice keywords it cannot read instead of asking for free text", () => {
+    const declined = (schema: Record<string, unknown>) =>
+      expect(readElicitationForm({ requestedSchema: { properties: { v: schema } } })).toBeUndefined()
+    declined({ type: "string", oneOf: [{ pattern: "^v" }, { const: "latest" }] })
+    declined({ type: "string", enum: [] })
+    declined({ oneOf: [{ type: "string" }, { type: "number" }] })
+    declined({ type: "string", const: "ack" })
+  })
+
+  test("treats `_other` as a companion only for a choice question with a plain text companion", () => {
+    const freeText = readElicitationForm({
+      requestedSchema: { properties: { note: { type: "string", title: "Note" }, note_other: { type: "string", title: "More" } } },
+    })!
+    expect(freeText.questions.map((question) => question.question)).toEqual(["Note", "More"])
+    expect(
+      readElicitationForm({
+        requestedSchema: {
+          properties: { q1: { type: "string", enum: ["a", "b"] }, q1_other: { type: "integer" } },
+        },
+      }),
+    ).toBeUndefined()
+  })
+
+  test("does not drop typed text on a closed choice, and a required choice needs a pick", () => {
+    const closed = readElicitationForm({ requestedSchema: { properties: { env: { type: "string", enum: ["dev", "prod"] } } } })!
+    expect(closed.problems([["staging"]])).toEqual(["The answer: pick one of the options"])
+    const required = readElicitationForm({
+      requestedSchema: {
+        properties: { q1: { type: "string", enum: ["a", "b"] }, q1_other: { type: "string" } },
+        required: ["q1"],
+      },
+    })!
+    expect(required.problems([["c"]])).toEqual(["The answer: pick one of the options"])
+    expect(required.problems([["a", "c"]])).toEqual([])
+  })
+
+  test("checks dates against the calendar and date-times for a time zone", () => {
+    const form = readElicitationForm({
+      requestedSchema: {
+        properties: { d: { type: "string", format: "date" }, t: { type: "string", format: "date-time" } },
+      },
+    })!
+    expect(form.problems([["2025-02-28"], ["2025-02-28T10:00:00Z"]])).toEqual([])
+    expect(form.problems([["2025-02-31"], ["2025-02-28T10:00:00"]])).toEqual([
+      "Question 1: must be a valid date",
+      "Question 2: must be a valid date-time",
+    ])
+  })
 })
 
 describe("answerElicitation", () => {

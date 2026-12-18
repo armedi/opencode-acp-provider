@@ -232,8 +232,11 @@ interface SessionState {
   defaultRequestPermission?: PermissionHandler
   onPermissionChange?: (delta: 1 | -1) => void
   requestElicitation?: ElicitationHandler
-  /** Open elicitations; aborted when the turn is cancelled or the session ends. */
-  elicitations: Set<AbortController>
+  /**
+   * Open elicitations, with the turn each arrived in; aborted when that turn ends or is cancelled, or the
+   * session ends. One that arrived outside a turn lasts until it is answered or the session ends.
+   */
+  elicitations: Map<AbortController, Promise<unknown> | undefined>
   /** Called when this session's command list is advertised. */
   onCommands?: (commands: AcpCommand[]) => void
 }
@@ -636,7 +639,7 @@ export class AcpClient {
       return { action: "decline" }
     }
     const controller = new AbortController()
-    session.elicitations.add(controller)
+    session.elicitations.set(controller, session.turn)
     session.onPermissionChange?.(1)
     try {
       return await handler(params, controller.signal)
@@ -649,10 +652,13 @@ export class AcpClient {
     }
   }
 
-  private abortElicitations(session: SessionState | undefined) {
+  private abortElicitations(session: SessionState | undefined, turn?: Promise<unknown>) {
     if (!session) return
-    for (const controller of session.elicitations) controller.abort()
-    session.elicitations.clear()
+    for (const [controller, from] of session.elicitations) {
+      if (turn !== undefined && from !== turn) continue
+      controller.abort()
+      session.elicitations.delete(controller)
+    }
   }
 
   private reply(
@@ -810,7 +816,7 @@ export class AcpClient {
       defaultRequestPermission: options.requestPermission,
       onPermissionChange: options.onPermissionChange,
       requestElicitation: options.requestElicitation,
-      elicitations: new Set(),
+      elicitations: new Map(),
     })
     // The notification can arrive before the response that names the session.
     const advertised = this.commands.get(sessionId)
@@ -936,7 +942,7 @@ export class AcpClient {
       defaultRequestPermission: options.requestPermission,
       onPermissionChange: options.onPermissionChange,
       requestElicitation: options.requestElicitation,
-      elicitations: new Set(),
+      elicitations: new Map(),
     })
     // The notification can arrive before the response that names the session.
     const advertised = this.commands.get(sessionId)
@@ -1075,6 +1081,8 @@ export class AcpClient {
       }
       return { stopReason: result?.stopReason ?? "end_turn", text }
     } finally {
+      // The agent may end its turn without waiting for an answer; the question then has nobody to read it.
+      this.abortElicitations(session, turn)
       if (session.turn === turn) session.turn = undefined
       const current = this.sessions.get(sessionId)
       if (current?.onUpdate === onUpdate) {
