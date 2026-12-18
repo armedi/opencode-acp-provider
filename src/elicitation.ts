@@ -13,6 +13,15 @@ export type QuestionAnswers = string[][]
 
 export type AskQuestions = (questions: OpencodeQuestion[], signal: AbortSignal) => Promise<QuestionAnswers>
 
+/** The session's `question` permission refused to ask the user. */
+export class QuestionDeniedError extends Error {
+  constructor(detail = "") {
+    const suffix = detail && detail !== "Error" && detail !== "Unknown error" ? `: ${detail}` : ""
+    super(`Permission denied: question${suffix}`)
+    this.name = "QuestionDeniedError"
+  }
+}
+
 type Value = string | number | boolean
 
 interface Choice {
@@ -20,22 +29,47 @@ interface Choice {
   value: Value
 }
 
+/** Constraints on typed text that the adapter checks before accepting an answer. */
+interface TextRules {
+  minLength?: number
+  maxLength?: number
+  pattern?: RegExp
+  format?: string
+}
+
 interface Field {
   key: string
   title: string
+  /** The schema gave the field no title or description of its own. */
+  untitled: boolean
   multiple: boolean
+  required: boolean
   /** Empty for a free-text field. */
   choices: Choice[]
+  text: TextRules
+  minItems?: number
+  maxItems?: number
   /** Companion free-text property, e.g. Antigravity's `q1_other` for `q1`. */
   otherKey?: string
+  otherText?: TextRules
 }
 
 export interface ElicitationForm {
   questions: OpencodeQuestion[]
+  /** Why the answers do not satisfy the requested schema; empty when they do. */
+  problems: (answers: QuestionAnswers) => string[]
   respond: (answers: QuestionAnswers) => AcpElicitationResponse
 }
 
 const OTHER_SUFFIX = "_other"
+const MAX_ATTEMPTS = 3
+
+const FORMATS: Record<string, (text: string) => boolean> = {
+  email: (text) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text),
+  uri: (text) => URL.canParse(text),
+  date: (text) => /^\d{4}-\d{2}-\d{2}$/.test(text) && !Number.isNaN(Date.parse(text)),
+  "date-time": (text) => /^\d{4}-\d{2}-\d{2}T/.test(text) && !Number.isNaN(Date.parse(text)),
+}
 
 function record(value: unknown): Record<string, any> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, any>) : undefined
@@ -47,6 +81,48 @@ function nonEmpty(value: unknown): string | undefined {
 
 function isValue(value: unknown): value is Value {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+}
+
+function count(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
+/** Undefined when the schema asks for a constraint the adapter cannot check. */
+function readTextRules(schema: Record<string, any>): TextRules | undefined {
+  const rules: TextRules = { minLength: count(schema.minLength), maxLength: count(schema.maxLength) }
+  if (schema.format !== undefined) {
+    if (typeof schema.format !== "string" || !FORMATS[schema.format]) return undefined
+    rules.format = schema.format
+  }
+  if (schema.pattern !== undefined) {
+    try {
+      rules.pattern = new RegExp(String(schema.pattern), "u")
+    } catch {
+      return undefined
+    }
+  }
+  return rules
+}
+
+function textProblem(label: string, text: string, rules: TextRules | undefined): string | undefined {
+  if (!rules) return undefined
+  const length = [...text].length
+  if (rules.minLength !== undefined && length < rules.minLength) return `${label}: needs at least ${rules.minLength} characters`
+  if (rules.maxLength !== undefined && length > rules.maxLength) return `${label}: allows at most ${rules.maxLength} characters`
+  if (rules.format && !FORMATS[rules.format](text)) return `${label}: must be a valid ${rules.format}`
+  if (rules.pattern && !rules.pattern.test(text)) return `${label}: must match ${rules.pattern.source}`
+  return undefined
+}
+
+function textHints(rules: TextRules | undefined): string[] {
+  if (!rules) return []
+  const hints: string[] = []
+  if (rules.minLength !== undefined && rules.maxLength !== undefined) hints.push(`${rules.minLength}–${rules.maxLength} characters`)
+  else if (rules.minLength !== undefined) hints.push(`at least ${rules.minLength} characters`)
+  else if (rules.maxLength !== undefined) hints.push(`at most ${rules.maxLength} characters`)
+  if (rules.format) hints.push(rules.format)
+  if (rules.pattern) hints.push(`matching ${rules.pattern.source}`)
+  return hints
 }
 
 function readChoices(schema: Record<string, any> | undefined): Choice[] | undefined {
@@ -69,19 +145,22 @@ function readChoices(schema: Record<string, any> | undefined): Choice[] | undefi
   })
 }
 
-function readField(key: string, schema: Record<string, any>): Field | undefined {
-  const title = nonEmpty(schema.title) ?? nonEmpty(schema.description) ?? key
+function readField(key: string, schema: Record<string, any>, required: boolean): Field | undefined {
+  const named = nonEmpty(schema.title) ?? nonEmpty(schema.description)
+  const base = { key, title: named ?? key, untitled: !named, required, text: {} }
   if (schema.type === "array") {
     const choices = readChoices(record(schema.items))
-    return choices ? { key, title, multiple: true, choices } : undefined
+    if (!choices) return undefined
+    return { ...base, multiple: true, choices, minItems: count(schema.minItems), maxItems: count(schema.maxItems) }
   }
   if (schema.type === "boolean") {
-    return { key, title, multiple: false, choices: [{ label: "Yes", value: true }, { label: "No", value: false }] }
+    return { ...base, multiple: false, choices: [{ label: "Yes", value: true }, { label: "No", value: false }] }
   }
   const choices = readChoices(schema)
-  if (choices) return { key, title, multiple: false, choices }
-  if (schema.type === "string" || schema.type === undefined) return { key, title, multiple: false, choices: [] }
-  return undefined
+  if (choices) return { ...base, multiple: false, choices }
+  if (schema.type !== "string" && schema.type !== undefined) return undefined
+  const text = readTextRules(schema)
+  return text ? { ...base, multiple: false, choices: [], text } : undefined
 }
 
 /** Antigravity names its questions `q1`, `q2`, …, `q10` and serializes `q10` before `q2`. */
@@ -90,14 +169,40 @@ function questionOrder(key: string) {
   return match ? Number(match[1]) : undefined
 }
 
+function fieldHints(field: Field): string[] {
+  const hints = field.required ? ["required"] : []
+  if (field.minItems !== undefined) hints.push(`choose at least ${field.minItems}`)
+  if (field.maxItems !== undefined) hints.push(`choose at most ${field.maxItems}`)
+  return [...hints, ...textHints(field.choices.length ? field.otherText : field.text)]
+}
+
+interface Reading {
+  chosen: Value[]
+  typed: string
+}
+
+function readAnswer(field: Field, answer: string[] | undefined): Reading {
+  const chosen: Value[] = []
+  const typed: string[] = []
+  for (const entry of answer ?? []) {
+    const choice = field.choices.find((candidate) => candidate.label === entry)
+    if (choice) chosen.push(choice.value)
+    else if (entry.trim()) typed.push(entry.trim())
+  }
+  return { chosen, typed: typed.join(", ") }
+}
+
 /**
  * Read a form elicitation as OpenCode questions. Returns undefined for anything
- * that is not a flat form OpenCode can ask, such as URL mode or nested objects.
+ * that is not a flat form OpenCode can ask, such as URL mode, nested objects,
+ * or constraints the adapter cannot check.
  */
 export function readElicitationForm(request: AcpElicitationRequest): ElicitationForm | undefined {
   if (request.mode !== undefined && request.mode !== "form") return undefined
-  const properties = record(record(request.requestedSchema)?.properties)
+  const schema = record(request.requestedSchema)
+  const properties = record(schema?.properties)
   if (!properties) return undefined
+  const required = new Set(Array.isArray(schema?.required) ? schema.required.filter((key: unknown) => typeof key === "string") : [])
 
   const keys = Object.keys(properties)
   const companions = new Set(
@@ -106,52 +211,98 @@ export function readElicitationForm(request: AcpElicitationRequest): Elicitation
   const fields: Field[] = []
   for (const key of keys) {
     if (companions.has(key)) continue
-    const schema = record(properties[key])
-    const field = schema && readField(key, schema)
+    const property = record(properties[key])
+    const field = property && readField(key, property, required.has(key))
     if (!field) return undefined
     const otherKey = `${key}${OTHER_SUFFIX}`
-    if (companions.has(otherKey) && field.choices.length) field.otherKey = otherKey
+    if (companions.has(otherKey) && field.choices.length) {
+      const otherText = readTextRules(record(properties[otherKey]) ?? {})
+      if (!otherText) return undefined
+      field.otherKey = otherKey
+      field.otherText = otherText
+    }
     fields.push(field)
   }
   if (!fields.length) return undefined
+  // A required companion would demand the free-form answer even when a choice was picked.
+  if ([...companions].some((key) => required.has(key))) return undefined
   if (fields.every((field) => questionOrder(field.key) !== undefined)) {
     fields.sort((a, b) => questionOrder(a.key)! - questionOrder(b.key)!)
   }
 
-  const questions = fields.map((field, index) => ({
-    question: field.title,
-    header: fields.length > 1 ? `Question ${index + 1}` : "Question",
-    options: field.choices.map((choice) => ({ label: choice.label, description: "" })),
-    ...(field.multiple ? { multiple: true } : {}),
-  }))
+  // The request message often carries the actual question, e.g. for an untitled field named `pm`.
+  const message = nonEmpty(request.message)
+  const questions = fields.map((field, index) => {
+    const hints = fieldHints(field)
+    let text = field.title
+    if (message && index === 0) text = fields.length === 1 && field.untitled ? message : `${message}\n\n${field.title}`
+    return {
+      question: hints.length ? `${text} (${hints.join("; ")})` : text,
+      header: fields.length > 1 ? `Question ${index + 1}` : "Question",
+      options: field.choices.map((choice) => ({ label: choice.label, description: "" })),
+      ...(field.multiple ? { multiple: true } : {}),
+    }
+  })
+
+  const problems = (answers: QuestionAnswers) => {
+    const found: string[] = []
+    fields.forEach((field, index) => {
+      const { chosen, typed } = readAnswer(field, answers[index])
+      const label = fields.length > 1 ? `Question ${index + 1}` : "The answer"
+      if (!field.choices.length) {
+        if (!typed) {
+          if (field.required) found.push(`${label}: is required`)
+          return
+        }
+        const problem = textProblem(label, typed, field.text)
+        if (problem) found.push(problem)
+        return
+      }
+      // Antigravity reads the companion text as the answer when no option fits.
+      const other = field.otherKey ? typed : ""
+      if (!chosen.length && !other) {
+        if (field.required) found.push(`${label}: ${typed ? "pick one of the options" : "is required"}`)
+        return
+      }
+      if (!field.multiple && chosen.length > 1) found.push(`${label}: pick only one option`)
+      if (chosen.length && field.minItems !== undefined && chosen.length < field.minItems) {
+        found.push(`${label}: pick at least ${field.minItems} options`)
+      }
+      if (field.maxItems !== undefined && chosen.length > field.maxItems) found.push(`${label}: pick at most ${field.maxItems} options`)
+      const problem = other ? textProblem(label, other, field.otherText) : undefined
+      if (problem) found.push(problem)
+    })
+    return found
+  }
 
   return {
     questions,
+    problems,
     respond(answers) {
       const content: Record<string, unknown> = {}
       fields.forEach((field, index) => {
-        const chosen: Value[] = []
-        const typed: string[] = []
-        for (const answer of answers[index] ?? []) {
-          const choice = field.choices.find((candidate) => candidate.label === answer)
-          if (choice) chosen.push(choice.value)
-          else if (answer.trim()) typed.push(answer.trim())
-        }
+        const { chosen, typed } = readAnswer(field, answers[index])
         if (chosen.length) content[field.key] = field.multiple ? chosen : chosen[0]
-        const text = typed.join(", ")
-        if (!text) return
-        if (field.otherKey) content[field.otherKey] = text
-        else if (!field.choices.length) content[field.key] = text
+        if (!typed) return
+        if (field.otherKey) content[field.otherKey] = typed
+        else if (!field.choices.length) content[field.key] = typed
       })
       // Nothing answered: let the agent treat the question as skipped.
-      return Object.keys(content).length ? { action: "accept", content } : { action: "cancel" }
+      if (!Object.keys(content).length) return { action: "cancel" }
+      return problems(answers).length ? { action: "cancel" } : { action: "accept", content }
     },
   }
 }
 
+function isUnanswered(answers: QuestionAnswers) {
+  return answers.every((answer) => !answer?.some((entry) => entry.trim()))
+}
+
 /**
  * Answer an elicitation by asking the user through OpenCode. Forms OpenCode
- * cannot show are declined; a dismissed or interrupted question is cancelled.
+ * cannot show, or that the session's question permission refuses, are
+ * declined; a dismissed or interrupted question is cancelled. Answers that
+ * break the schema are asked again, then cancelled.
  */
 export async function answerElicitation(
   request: AcpElicitationRequest,
@@ -160,11 +311,23 @@ export async function answerElicitation(
 ): Promise<AcpElicitationResponse> {
   const form = readElicitationForm(request)
   if (!form) return { action: "decline" }
-  if (signal.aborted) return { action: "cancel" }
+  let questions = form.questions
   try {
-    const answers = await ask(form.questions, signal)
-    return signal.aborted ? { action: "cancel" } : form.respond(answers)
-  } catch {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      if (signal.aborted) return { action: "cancel" }
+      const answers = await ask(questions, signal)
+      if (signal.aborted) return { action: "cancel" }
+      const problems = isUnanswered(answers) ? [] : form.problems(answers)
+      if (!problems.length) return form.respond(answers)
+      const note = `Please fix: ${problems.join("; ")}.`
+      questions = form.questions.map((question, index) =>
+        index === 0 ? { ...question, question: `${note}\n\n${question.question}` } : question,
+      )
+    }
     return { action: "cancel" }
+  } catch (error) {
+    // The builtin tool reports its own permission failure as a plain error with this message.
+    const denied = error instanceof QuestionDeniedError || /^Permission denied: question\b/.test(String((error as any)?.message))
+    return denied ? { action: "decline" } : { action: "cancel" }
   }
 }

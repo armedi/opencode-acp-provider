@@ -8,6 +8,7 @@ import { Schema } from "effect"
 import packageJson from "../package.json" with { type: "json" }
 import type { AcpMcpServer } from "./acp-client.ts"
 import { backstopSession, type BackstopSession } from "./backstop.ts"
+import { QuestionDeniedError } from "./elicitation.ts"
 import type { AcpServerConfig, LogFn, McpCatalog, McpLease } from "./server-manager.ts"
 import type { LocalService } from "./steering.ts"
 import { basicAuth, BodyTooLargeError, endFailedResponse, errorMessage, listenLocal, readBody, sleep } from "./util.ts"
@@ -610,6 +611,13 @@ async function askUser(
 ) {
   const service = typeof localService === "function" ? await localService() : localService
   if (service) {
+    // The HTTP form route skips the session's tool policy, which the builtin tool applies itself.
+    try {
+      await ctx.permission.assert({ sessionID: sessionKey as any, action: "question", resources: ["*"] } as any)
+    } catch (error) {
+      if (signal.aborted) throw error
+      throw new QuestionDeniedError(errorMessage(error))
+    }
     try {
       return await askViaForm(ctx, service, sessionKey, args, signal, log)
     } catch (error) {

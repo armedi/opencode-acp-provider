@@ -232,7 +232,9 @@ token per ACP session. Every tool is a 1:1 wrapper:
 | `worktree_create` | `worktree.create` for the calling session's project (returns the actual directory) |
 | `worktree_remove` | `worktree.remove` |
 
-The wrapped builtins (`subagent`, `question`, `todowrite`) assert their own permissions. The
+The wrapped builtins (`subagent`, `question`, `todowrite`) assert their own permissions; when
+`question` opens its form through the local server's form API instead, the plugin asserts the
+`question` permission (resource `*`) first. The
 `session_*` tools are normally client-only, so they assert a `session` permission on the target id:
 reads default to the calling session, while reading another session, `session_wait`, `session_prompt`,
 and `session_interrupt` need permission for that id, and `session_list` and `session_create` assert
@@ -334,7 +336,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | `mode` | `string` | ACP session mode applied to pooled sessions, e.g. `accept-edits`, `auto`, or `plan`. |
 | `meta` | `object` | ACP `_meta` passed to `session/new`. |
 | `autoApprove` | `boolean` | Auto-approve `session/request_permission` requests. Defaults to `true`. When `false`, each request goes through OpenCode's permission prompt (action `acp_tool`) and requests without an OpenCode session are denied. A question encoded as a permission request is never auto-approved and is declined instead. |
-| `elicitation` | `boolean` | Offer form elicitation, so questions the agent sends as `elicitation/create` (Antigravity's `ask_question`) open OpenCode's question form. Defaults to `true`. Forms OpenCode cannot ask, such as URL or nested ones, are declined. |
+| `elicitation` | `boolean` | Offer form elicitation, so questions the agent sends as `elicitation/create` (Antigravity's `ask_question`) open OpenCode's question form. Defaults to `true`. The request message is shown with the first question, and `required`, `minLength`/`maxLength`, `minItems`/`maxItems`, `pattern` and the `email`/`uri`/`date`/`date-time` formats are checked: an answer that breaks them is asked again, up to three times, then cancelled. Forms OpenCode cannot ask, such as URL or nested ones or other formats, and questions the session's `question` permission denies, are declined. |
 | `skills` | `boolean` | Expose OpenCode's skills through this agent's native skill discovery. Defaults to `true`. See [Skills](#skills). |
 | `disabled` | `boolean` | Skip the server without deleting its configuration. |
 

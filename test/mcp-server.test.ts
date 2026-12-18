@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { Schema } from "effect"
+import { answerElicitation, QuestionDeniedError } from "../src/elicitation.ts"
 import { askQuestions, createMcpServer, bridgeCommand, parseModelRef } from "../src/mcp-server.ts"
 
 function context(overrides: Record<string, any> = {}) {
@@ -713,6 +714,7 @@ test("asks questions through the local form API when a service is available", as
         location: { directory: "/tmp/test-project" },
       }),
     },
+    permission: { assert: async () => {} },
     tool: {
       list: async () => [
         {
@@ -785,6 +787,7 @@ test("falls back to the builtin question tool when the form API is unavailable",
         location: { directory: "/tmp/test-project" },
       }),
     },
+    permission: { assert: async () => {} },
     tool: {
       list: async () => [
         {
@@ -852,6 +855,7 @@ test("askQuestions returns answers from the form API or the builtin question too
   ]
   const builtinCalls: unknown[] = []
   const ctx = context({
+    permission: { assert: async () => {} },
     tool: {
       list: async () => [
         {
@@ -878,6 +882,57 @@ test("askQuestions returns answers from the form API or the builtin question too
 
     const noTool = context()
     await expect(askQuestions(noTool, "ses_caller", questions, signal)).rejects.toThrow("question tool is not available")
+  } finally {
+    forms.stop(true)
+  }
+})
+
+test("does not open a form when the session denies the question permission", async () => {
+  let requests = 0
+  const forms = Bun.serve({
+    port: 0,
+    fetch: () => {
+      requests += 1
+      return Response.json({ data: { id: "frm_denied" } })
+    },
+  })
+  const asserted: any[] = []
+  let builtinRuns = 0
+  const ctx = context({
+    permission: {
+      assert: async (input: any) => {
+        asserted.push(input)
+        throw new Error("question is denied")
+      },
+    },
+    tool: {
+      list: async () => [
+        {
+          name: "question",
+          execute: async () => {
+            builtinRuns += 1
+            return { output: { answers: [["Yes"]] } }
+          },
+        },
+      ],
+    },
+  })
+  const questions = [{ header: "Q", question: "Proceed?", options: [{ label: "Yes", description: "" }] }]
+  const localService = { url: `http://127.0.0.1:${forms.port}`, password: "secret" }
+  try {
+    const error = await askQuestions(ctx, "ses_caller", questions, new AbortController().signal, { localService }).catch((e) => e)
+    expect(error).toBeInstanceOf(QuestionDeniedError)
+    expect(error.message).toBe("Permission denied: question: question is denied")
+    expect(asserted).toEqual([{ sessionID: "ses_caller", action: "question", resources: ["*"] }])
+
+    const elicited = await answerElicitation(
+      { mode: "form", requestedSchema: { properties: { ok: { type: "boolean", title: "Proceed?" } } } },
+      (asked, signal) => askQuestions(ctx, "ses_caller", asked, signal, { localService }),
+      new AbortController().signal,
+    )
+    expect(elicited).toEqual({ action: "decline" })
+    expect(requests).toBe(0)
+    expect(builtinRuns).toBe(0)
   } finally {
     forms.stop(true)
   }

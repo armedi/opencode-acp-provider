@@ -40,7 +40,7 @@ describe("readElicitationForm", () => {
     const form = readElicitationForm(antigravityForm)
     expect(form?.questions).toEqual([
       {
-        question: "Which color?",
+        question: "The agent has 2 questions.\n\nWhich color?",
         header: "Question 1",
         options: [
           { label: "Red", description: "" },
@@ -112,7 +112,68 @@ describe("readElicitationForm", () => {
     })
   })
 
+  test("shows the request message, in place of an untitled field's key", () => {
+    const untitled = readElicitationForm({
+      message: "Which package manager should I use?",
+      requestedSchema: { properties: { pm: { type: "string", enum: ["npm", "bun"] } } },
+    })!
+    expect(untitled.questions[0].question).toBe("Which package manager should I use?")
+    const titled = readElicitationForm({
+      message: "Before deploying:",
+      requestedSchema: { properties: { env: { type: "string", title: "Environment", enum: ["dev"] } } },
+    })!
+    expect(titled.questions[0].question).toBe("Before deploying:\n\nEnvironment")
+  })
+
+  test("enforces required fields and text constraints", () => {
+    const form = readElicitationForm({
+      requestedSchema: {
+        properties: {
+          env: { type: "string", title: "Environment", enum: ["dev", "prod"] },
+          note: { type: "string", title: "Note", maxLength: 5 },
+          mail: { type: "string", title: "Email", format: "email" },
+        },
+        required: ["env", "note"],
+      },
+    })!
+    expect(form.questions.map((question) => question.question)).toEqual([
+      "Environment (required)",
+      "Note (required; at most 5 characters)",
+      "Email (email)",
+    ])
+    expect(form.problems([["dev"], ["short"], []])).toEqual([])
+    expect(form.respond([["dev"], ["short"], []])).toEqual({ action: "accept", content: { env: "dev", note: "short" } })
+    expect(form.problems([[], ["too long"], ["nope"]])).toEqual([
+      "Question 1: is required",
+      "Question 2: allows at most 5 characters",
+      "Question 3: must be a valid email",
+    ])
+    expect(form.problems([["staging"], ["ok"], []])).toEqual(["Question 1: pick one of the options"])
+    expect(form.respond([[], ["too long"], []])).toEqual({ action: "cancel" })
+  })
+
+  test("enforces item counts and the companion field's length", () => {
+    const form = readElicitationForm({
+      requestedSchema: {
+        properties: {
+          q1: {
+            type: "array",
+            title: "Fruits",
+            minItems: 2,
+            items: { anyOf: [{ const: "a", title: "Apple" }, { const: "b", title: "Banana" }] },
+          },
+          q1_other: { type: "string", maxLength: 3 },
+        },
+      },
+    })!
+    expect(form.problems([["Apple"]])).toEqual(["The answer: pick at least 2 options"])
+    expect(form.problems([["Kiwifruit"]])).toEqual(["The answer: allows at most 3 characters"])
+    expect(form.problems([["Apple", "Banana", "Fig"]])).toEqual([])
+  })
+
   test("rejects forms OpenCode cannot ask", () => {
+    expect(readElicitationForm({ requestedSchema: { properties: { s: { type: "string", format: "ipv4" } } } })).toBeUndefined()
+    expect(readElicitationForm({ requestedSchema: { properties: { s: { type: "string", pattern: "(" } } } })).toBeUndefined()
     expect(readElicitationForm({ mode: "url", requestedSchema: antigravityForm.requestedSchema })).toBeUndefined()
     expect(readElicitationForm({ requestedSchema: { properties: {} } })).toBeUndefined()
     expect(readElicitationForm({ requestedSchema: { properties: { n: { type: "number" } } } })).toBeUndefined()
@@ -149,6 +210,46 @@ describe("answerElicitation", () => {
     )
     expect(result).toEqual({ action: "decline" })
     expect(asked).toBe(false)
+  })
+
+  test("asks again when the answer breaks the schema, then cancels", async () => {
+    const form = {
+      requestedSchema: { properties: { name: { type: "string", title: "Name", minLength: 3 } }, required: ["name"] },
+    }
+    const asked: string[] = []
+    const fixed = await answerElicitation(
+      form,
+      async (questions) => {
+        asked.push(questions[0].question)
+        return asked.length === 1 ? [["Al"]] : [["Alice"]]
+      },
+      signal,
+    )
+    expect(fixed).toEqual({ action: "accept", content: { name: "Alice" } })
+    expect(asked[1]).toBe("Please fix: The answer: needs at least 3 characters.\n\nName (required; at least 3 characters)")
+
+    let attempts = 0
+    const stubborn = await answerElicitation(
+      form,
+      async () => {
+        attempts += 1
+        return [["Al"]]
+      },
+      signal,
+    )
+    expect(stubborn).toEqual({ action: "cancel" })
+    expect(attempts).toBe(3)
+  })
+
+  test("declines when the session's question permission refuses", async () => {
+    const viaBuiltin = await answerElicitation(
+      antigravityForm,
+      async () => {
+        throw new Error("Permission denied: question")
+      },
+      signal,
+    )
+    expect(viaBuiltin).toEqual({ action: "decline" })
   })
 
   test("cancels when the question is dismissed or the turn is interrupted", async () => {
