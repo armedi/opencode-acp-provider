@@ -1226,7 +1226,11 @@ export class AcpServerManager {
 
   private recordModes(state: AcpServerState, client: AcpClient, sessionId: string) {
     const modes = client.sessionModes(sessionId)
-    if (modes) state.modes = { availableModes: modes.availableModes }
+    if (!modes) return
+    const changed = state.modes?.availableModes.map((mode) => mode.id).join() !== modes.availableModes.map((mode) => mode.id).join()
+    state.modes = { availableModes: modes.availableModes }
+    // The mode command is listed only for agents with modes.
+    if (changed) this.onCommands?.(state.config.id)
   }
 
   /** The open ACP sessions of one OpenCode session on a server, in any directory. */

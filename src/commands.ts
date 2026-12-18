@@ -55,8 +55,11 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
       if (server && id !== server) continue
       if (state.config.disabled) continue
       // Not reported yet: keep the cached list until the agent sends its own.
-      if (state.commands === undefined) continue
-      const forwarded = forwardable(state.commands, skills)
+      if (state.commands === undefined && !state.modes) continue
+      const advertised = state.commands === undefined
+        ? (commands.get(id) ?? []).filter((command) => command.name !== MODE_COMMAND)
+        : forwardable(state.commands, skills)
+      const forwarded = state.modes ? [modeCommand(state.config), ...advertised] : advertised
       const previous = commands.get(id)
       if (forwarded.length) {
         commands.set(id, forwarded)
@@ -120,21 +123,19 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
   }
 
   const registration = await ctx.command.transform((editor) => {
-    for (const [server, state] of manager.servers) {
-      if (state.config.disabled) continue
-      editor.add({
-        name: `${server}:${MODE_COMMAND}`,
-        description: `Show or switch the ${agentName(state.config)} session mode, e.g. plan or accept edits`,
-        execute: async ({ sessionID, prompt }) => {
-          await assertSessionServer(server, MODE_COMMAND, sessionID)
-          await runModeCommand({ ctx, manager, server, sessionID, text: typeof prompt.text === "string" ? prompt.text : "" })
-        },
-      })
-    }
     for (const [server, list] of commands) {
       for (const command of list) {
-        // This plugin's own mode command takes the name.
-        if (command.name === MODE_COMMAND) continue
+        if (command.name === MODE_COMMAND) {
+          editor.add({
+            name: `${server}:${command.name}`,
+            description: command.description,
+            execute: async ({ sessionID, prompt }) => {
+              await assertSessionServer(server, command.name, sessionID)
+              await runModeCommand({ ctx, manager, server, sessionID, text: typeof prompt.text === "string" ? prompt.text : "" })
+            },
+          })
+          continue
+        }
         editor.add({
           name: `${server}:${command.name}`,
           description: command.description,
@@ -232,8 +233,13 @@ function sameRegistered(left: RegisteredCommand[], right: RegisteredCommand[]) {
  * their own skills to slash commands, so without this the palette fills with a
  * second copy of every skill.
  */
+/** Handled by this plugin rather than forwarded, so it replaces an agent command of the same name. */
+function modeCommand(config: Parameters<typeof agentName>[0]): RegisteredCommand {
+  return { name: MODE_COMMAND, description: `Show or switch the ${agentName(config)} session mode, such as plan or accept edits` }
+}
+
 function forwardable(commands: AcpCommand[], skills: Set<string>) {
-  const seen = new Set<string>()
+  const seen = new Set<string>([MODE_COMMAND])
   const forwarded: RegisteredCommand[] = []
   for (const command of commands) {
     if (seen.has(command.name)) continue
