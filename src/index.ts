@@ -24,6 +24,8 @@ import { createCommandBridge } from "./commands.ts"
 import { effortLevels, readInventory, writeInventory, type AcpInventory } from "./inventory.ts"
 import { debugLog } from "./debug.ts"
 import { agentName, errorMessage } from "./util.ts"
+import { AcpProviderRpc, type AcpSessionState } from "./rpc.ts"
+import { findMode } from "./modes.ts"
 
 type LogLevel = "debug" | "info" | "warn" | "error"
 
@@ -275,7 +277,22 @@ export default Plugin.define({
       }
     }
 
+    let stateRpc: Awaited<ReturnType<typeof ctx.rpc.register<typeof AcpProviderRpc>>> | undefined
+    const describeState = (sessionID: string, server: string | undefined): AcpSessionState => {
+      const state = server ? manager.get(server) : undefined
+      if (!server || !state) {
+        return { sessionID, server: null, agent: null, connected: false, busy: false, modes: null, context: null }
+      }
+      return { sessionID, server, agent: agentName(state.config), ...manager.sessionState(server, sessionID) }
+    }
+
     manager = new AcpServerManager({
+      onSessionState: (server, key) => {
+        if (disposed || !stateRpc) return
+        void stateRpc.events
+          .emit("stateChanged", describeState(key, server) as unknown as Readonly<Record<string, unknown>>)
+          .catch(() => {})
+      },
       servers,
       defaultCwd: ctx.location.directory,
       log,
@@ -583,6 +600,32 @@ export default Plugin.define({
         } catch (error) {
           commandBridge = undefined
           log("warn", `ACP commands disabled: ${errorMessage(error)}`)
+        }
+      }
+
+      // GUI clients read and switch a conversation's ACP status through this RPC.
+      if (typeof ctx.rpc?.register === "function") {
+        const stateFor = async (sessionID: string) => {
+          const session = await ctx.session.get({ sessionID: sessionID as never }).catch(() => undefined)
+          const providerID = session?.model?.providerID
+          return describeState(sessionID, providerID ? serverForProvider.get(providerID) : undefined)
+        }
+        try {
+          stateRpc = await ctx.rpc.register(AcpProviderRpc, {
+            getState: async (input) => stateFor((input as { sessionID: string }).sessionID),
+            setMode: async (input) => {
+              const { sessionID, mode } = input as { sessionID: string; mode: string }
+              const current = await stateFor(sessionID)
+              if (!current.server) throw new Error(`Session ${sessionID} is not using an ACP model`)
+              const modes = manager.sessionModes(current.server, sessionID)
+              const modeId = modes ? findMode(modes, mode)?.id ?? mode : mode
+              await manager.setSessionMode(current.server, sessionID, modeId)
+              return stateFor(sessionID)
+            },
+          })
+          registrations.push(stateRpc)
+        } catch (error) {
+          log("warn", `ACP state RPC disabled: ${errorMessage(error)}`)
         }
       }
 
