@@ -282,6 +282,19 @@ function handle(message) {
       if (argument("--delay-set-mode") && message.params?.modeId === argument("--delay-set-mode")) {
         return setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: {} }), Number(argument("--set-mode-delay") ?? 150))
       }
+      if (argument("--mode-then")) {
+        // Acknowledge, then change mode on its own, in one write so the client reads both together.
+        const reply = { jsonrpc: "2.0", id: message.id, result: {} }
+        const changed = {
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: message.params?.sessionId,
+            update: { sessionUpdate: "current_mode_update", currentModeId: argument("--mode-then") },
+          },
+        }
+        return process.stdout.write(`${JSON.stringify(reply)}\n${JSON.stringify(changed)}\n`)
+      }
       return send({ jsonrpc: "2.0", id: message.id, result: {} })
     case "session/close":
       if (argument("--delay-close")) {

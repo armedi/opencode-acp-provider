@@ -246,6 +246,11 @@ interface RequestOptions {
   onAbort?: () => void
   /** How long to wait for a reply after abort before rejecting. Defaults to 5s. */
   abortGraceMs?: number
+  /**
+   * Runs with the result as the reply is read, in order with the agent's notifications; an awaiting caller
+   * resumes only after notifications that arrived in the same read, so state it records there would be stale.
+   */
+  onResult?: (value: any) => void
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
@@ -678,6 +683,11 @@ export class AcpClient {
       }
       const succeed = (value: any) => {
         cleanup()
+        try {
+          options.onResult?.(value)
+        } catch (error) {
+          this.log("warn", `ACP request ${method} result handler failed: ${errorMessage(error)}`)
+        }
         resolveValue(value)
       }
       const fail = (error: Error) => {
@@ -985,12 +995,19 @@ export class AcpClient {
   async setMode(sessionId: string, modeId: string, owner?: object) {
     const session = this.sessions.get(sessionId)
     if (session && !this.matchesOwner(session, owner)) throw new AcpError("ACP session is owned by another client", -32003)
-    const result = await this.request("session/set_mode", { sessionId, modeId })
-    // Another owner may have taken the session over while the request was out.
-    if (session && this.sessions.get(sessionId) === session) {
-      session.modes = { availableModes: session.modes?.availableModes ?? [], currentModeId: modeId }
-    }
-    return result
+    return await this.request(
+      "session/set_mode",
+      { sessionId, modeId },
+      {
+        // Recorded in wire order, so a `current_mode_update` the agent sends after its reply still wins.
+        onResult: () => {
+          // Another owner may have taken the session over while the request was out.
+          if (session && this.sessions.get(sessionId) === session) {
+            session.modes = { availableModes: session.modes?.availableModes ?? [], currentModeId: modeId }
+          }
+        },
+      },
+    )
   }
 
   /** The session's modes as the agent last reported them, or undefined when it has none. */

@@ -1681,6 +1681,24 @@ test("reading modes does not wait for a session that is still opening", async ()
   }
 })
 
+test("a mode the agent reports right after acknowledging a switch wins", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes", "--mode-then", "acceptEdits", "--rpc-log", rpcLog] })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await instance.setSessionMode("fake", "chat", "plan")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("acceptEdits")
+    // Choosing plan again must reach the agent, which is no longer in plan.
+    await instance.setSessionMode("fake", "chat", "plan")
+    const setModes = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/set_mode")
+    expect(setModes.map((request) => request.params?.modeId)).toEqual(["plan", "plan"])
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("a stopped manager refuses mode switches", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })
