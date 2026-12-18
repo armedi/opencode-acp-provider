@@ -1204,13 +1204,15 @@ export class AcpServerManager {
           pooled.activeUnsolicited.finish("end_turn")
         }
         const k = modeKey(pooled.server, pooled.key)
-        await this.runControl(k, async () => {
+        const selected = this.runControl(k, async () => {
           // The pool can close or the manager stop while this waited behind another control step.
           this.assertLive()
           if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
           if (input.signal?.aborted) return
           await this.select(state, pooled, { model, effort }, poolKey, catalog)
         })
+        // A cancelled turn stops waiting; the queued step then sees the abort and does nothing.
+        await untilAborted(selected, input.signal)
         // A mode switch queued meanwhile must reach the session before the prompt does.
         await this.waitControlIdle(k, input.signal)
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
@@ -1342,19 +1344,7 @@ export class AcpServerManager {
     while (!signal?.aborted) {
       const control = this.controls.get(k)
       if (!control?.depth) return
-      if (!signal) {
-        await control.queue
-        continue
-      }
-      let onAbort = () => {}
-      await Promise.race([
-        control.queue,
-        new Promise<void>((resolve) => {
-          onAbort = resolve
-          signal.addEventListener("abort", onAbort, { once: true })
-        }),
-      ])
-      signal.removeEventListener("abort", onAbort)
+      await untilAborted(control.queue, signal)
     }
   }
 
@@ -1894,6 +1884,26 @@ function isUnknownSession(error: unknown) {
   if (!agentRefused(error)) return false
   if (error.code === ACP_UNKNOWN_SESSION) return true
   return /unknown (acp )?session|session .*not found|session .*does not exist/i.test(error.message)
+}
+
+/** Settle with `promise`, or resolve as soon as `signal` aborts, leaving `promise` to finish on its own. */
+async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return undefined
+  }
+  let onAbort = () => {}
+  const aborted = new Promise<undefined>((resolve) => {
+    onAbort = () => resolve(undefined)
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([promise, aborted])
+  } finally {
+    signal.removeEventListener("abort", onAbort)
+    promise.catch(() => {})
+  }
 }
 
 /** The agent answered the request with an error, as opposed to a timeout, cancel, or exit. */
