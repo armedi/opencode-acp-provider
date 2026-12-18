@@ -16,6 +16,7 @@ import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
 import { runSetup } from "./setup.ts"
+import type { AcpTurnUsage } from "./acp-client.ts"
 import {
   isUnsolicitedActivity,
   unsolicitedSummary,
@@ -236,6 +237,7 @@ export interface AcpUnsolicitedTurnInfo {
 interface AcpRunResult {
   stopReason: string
   text: string
+  usage?: AcpTurnUsage
 }
 
 export type AcpCompactResult =

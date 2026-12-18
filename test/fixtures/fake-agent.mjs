@@ -585,7 +585,10 @@ function handle(message) {
       update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } })
       update(sessionId, { sessionUpdate: "usage_update", used: 12, size: 200 })
 
-      setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } }), 5)
+      const usage = process.argv.includes("--turn-usage")
+        ? { usage: { inputTokens: 90, outputTokens: 30, thoughtTokens: 8, cachedReadTokens: 40, totalTokens: 120 } }
+        : {}
+      setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn", ...usage } }), 5)
       return
     }
     default:
