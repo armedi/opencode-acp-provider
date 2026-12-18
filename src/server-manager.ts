@@ -1033,17 +1033,18 @@ export class AcpServerManager {
         const eviction = this.reserveCapacity()
         // Install this reservation before the negotiation can open a session.
         negotiating = Promise.resolve().then(async () => {
-          if (eviction) await eviction
-          this.assertLive()
           const sessionStartedAt = Date.now()
           const resolvedSessionKey = input.sessionKey ?? input.key!
           const sessionIdRef = { id: "" }
-          const callbacks = this.sessionCallbacks(state, poolKey, resolvedSessionKey, sessionIdRef)
-          const lease = await catalog?.open()
           const storeKey = this.storeKey(poolKey, catalog?.scope)
+          let lease: McpLease | undefined
           let session: { sessionId: string } | undefined
           let reused = false
           try {
+            if (eviction) await eviction
+            this.assertLive()
+            const callbacks = this.sessionCallbacks(state, poolKey, resolvedSessionKey, sessionIdRef)
+            lease = await catalog?.open()
             // A plugin reload or an agent crash leaves a fresh process with no
             // sessions. Reattach to the one this OpenCode session had instead of
             // starting over and losing the conversation.
@@ -1115,6 +1116,8 @@ export class AcpServerManager {
             await this.applyEffort(state, client, session.sessionId, model, effort)
             await this.drainPendingModes(input.server, input.key!, client, session.sessionId)
           } catch (error) {
+            // Stop queueing mode switches behind this negotiation before the slow close.
+            if (this.negotiating.get(poolKey) === negotiating) this.negotiating.delete(poolKey)
             this.rejectPendingModes(input.server, input.key!, error)
             lease?.release()
             if (session) await client.closeSession(session.sessionId, this).catch(() => {})
@@ -1289,8 +1292,8 @@ export class AcpServerManager {
         try {
           await client.setMode(sessionId, override)
         } catch (error) {
-          // Clear a rejected deferred override so subsequent turns recover instead of failing repeatedly.
-          if (this.modeOverrides.get(k) === override) this.modeOverrides.delete(k)
+          // Clear an override the agent refused so later turns recover; keep it across timeouts and exits.
+          if (isAcpError(error) && error.fromAgent && this.modeOverrides.get(k) === override) this.modeOverrides.delete(k)
           throw error
         }
       }

@@ -269,6 +269,8 @@ function sessionParams(options: { mcpServers?: AcpMcpServer[]; additionalDirecto
 export class AcpError extends Error {
   code: number
   data: unknown
+  /** The agent answered the request with this error, as opposed to a timeout, cancel, or exit. */
+  fromAgent = false
   constructor(message: string, code = -32000, data?: unknown) {
     super(message)
     this.name = "AcpError"
@@ -500,7 +502,9 @@ export class AcpClient {
     if (!pending) return
     this.pending.delete(message.id)
     if (message.error) {
-      pending.reject(new AcpError(message.error.message, message.error.code, message.error.data))
+      const error = new AcpError(message.error.message, message.error.code, message.error.data)
+      error.fromAgent = true
+      pending.reject(error)
     } else {
       pending.resolve(message.result ?? {})
     }

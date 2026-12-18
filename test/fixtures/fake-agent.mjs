@@ -270,6 +270,10 @@ function handle(message) {
       return send({ jsonrpc: "2.0", id: message.id, result: { configOptions: optionsFor(sessionId) } })
     }
     case "session/set_mode":
+      if (argument("--exit-on-mode-once") && !existsSync(argument("--exit-on-mode-once"))) {
+        writeFileSync(argument("--exit-on-mode-once"), "")
+        process.exit(1)
+      }
       if (argument("--reject-mode") && message.params?.modeId === argument("--reject-mode")) {
         return send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: `mode ${message.params.modeId} rejected` } })
       }
