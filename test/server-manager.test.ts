@@ -1480,7 +1480,8 @@ test("a mode switch while a replacement opens its MCP lease reaches the replacem
   let opening = false
   const { instance } = manager({
     defaultCwd: dir,
-    agentArgs: ["--modes", "--rpc-log", rpcLog],
+    // The outgoing session acknowledges the switch only after the replacement has been swapped in.
+    agentArgs: ["--modes", "--delay-set-mode", "plan", "--set-mode-delay", "400", "--rpc-log", rpcLog],
     mcp: {
       async prepare() {
         const current = scope
