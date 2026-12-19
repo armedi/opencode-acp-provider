@@ -188,6 +188,8 @@ interface PooledSession {
   sessionKey: string
   sessionId: string
   client: AcpClient
+  /** A stored mode choice read after the session opened, still to be applied before a prompt. */
+  storedModePending?: boolean
   /** Undefined after a refused/uncertain config write; never assume it applied. */
   selection?: AcpSelection
   /** Scope of the live MCP tool catalog and of the stored conversation. */
@@ -1219,13 +1221,22 @@ export class AcpServerManager {
           selecting = true
           await this.select(state, pooled, { model, effort }, poolKey, catalog)
           // A stored choice that could not be read when the session opened is retried before each prompt.
+          // Once read it stays pending on the session until applied, so a turn cancelled in between does
+          // not lose it.
           if (this.sessions && !this.modeOverridesLoaded.has(k) && !input.signal?.aborted) {
             await this.loadModeOverride(k)
-            this.assertLive()
-            if (pooled.broken || input.signal?.aborted) return
-            if (this.modeOverridesLoaded.has(k) && this.modeOverrides.has(k)) {
-              await this.applySessionMode(pooled.server, pooled.key, pooled.client, pooled.sessionId)
-            }
+            if (this.modeOverridesLoaded.has(k) && this.modeOverrides.has(k)) pooled.storedModePending = true
+          }
+          if (!pooled.storedModePending) return
+          this.assertLive()
+          if (pooled.broken || input.signal?.aborted) return
+          try {
+            await this.applySessionMode(pooled.server, pooled.key, pooled.client, pooled.sessionId)
+            pooled.storedModePending = false
+          } catch (error) {
+            // A refused choice is cleared; anything else is retried on the next turn.
+            if (agentRefused(error)) pooled.storedModePending = false
+            throw error
           }
         })
         // A turn cancelled while its step is still queued stops waiting, and the step then does nothing.
