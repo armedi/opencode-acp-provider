@@ -74,6 +74,9 @@ async function pids(file: string) {
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** The session store key prefix the manager uses for a conversation's mode choice. */
+const MODE_KEY_PREFIX = String.fromCharCode(1) + "mode"
+
 function store() {
   const entries = new Map<string, string>()
   const sessionStore: AcpSessionStore = {
@@ -1779,6 +1782,48 @@ test("retries a stored mode choice that could not be read when the session opene
     const prompt = { fresh: "fresh", reused: "resumed" }
     await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
     expect(failed).toBe(true)
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a stored mode read during a cancelled turn is applied on the next turn", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const base = { defaultCwd: dir, mode: "acceptEdits", agentArgs: ["--modes", "--sessions-file", sessionsFile] }
+  const first = manager({ ...base, sessions: sessionStore })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  // The read when the session opens fails; the retry succeeds, but slowly.
+  let modeReads = 0
+  const flaky: AcpSessionStore = {
+    ...sessionStore,
+    async get(key) {
+      if (key.startsWith(MODE_KEY_PREFIX)) {
+        modeReads += 1
+        if (modeReads === 1) throw new Error("store unavailable")
+        if (modeReads === 2) await wait(200)
+      }
+      return sessionStore.get(key)
+    },
+  }
+  const second = manager({ ...base, sessions: flaky })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    const controller = new AbortController()
+    const cancelled = second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat", signal: controller.signal })
+    await wait(50)
+    controller.abort()
+    expect((await cancelled).stopReason).toBe("cancelled")
+    await wait(250)
     await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
     expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
   } finally {
