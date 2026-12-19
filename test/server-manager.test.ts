@@ -74,6 +74,9 @@ async function pids(file: string) {
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** The session store key prefix the manager uses for a conversation's mode choice. */
+const MODE_KEY_PREFIX = String.fromCharCode(1) + "mode"
+
 function store() {
   const entries = new Map<string, string>()
   const sessionStore: AcpSessionStore = {
@@ -103,6 +106,7 @@ function manager(
     onUnsolicited?: (turn: AcpUnsolicitedTurnInfo) => void
     unsolicitedTiming?: UnsolicitedTimingOptions
     discoverCommands?: boolean
+    mode?: string
   } = {},
 ) {
   const instance = new AcpServerManager({
@@ -111,6 +115,7 @@ function manager(
         id: "fake",
         command: [process.execPath, agent, ...(options.agentArgs ?? [])],
         autoApprove: true,
+        ...(options.mode ? { mode: options.mode } : {}),
       },
     ],
     defaultCwd: options.defaultCwd ?? tmpdir(),
@@ -1171,6 +1176,794 @@ test("interrupts an attached unsolicited continuation and notifies the agent", a
     instance.interrupt("ses_bg_int")
     const result = await attached
     expect(result.stopReason).toBe("cancelled")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("tracks session modes, switches a live session and keeps the choice for later sessions", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes", "--rpc-log", rpcLog] })
+  try {
+    await instance.initialize()
+    // Discovery saw the modes, so they are known before this conversation opens a session.
+    expect(instance.sessionModes("fake", "chat")?.availableModes.map((mode) => mode.id)).toEqual(["default", "acceptEdits", "plan"])
+
+    await instance.setSessionMode("fake", "chat", "plan")
+    await instance.run({ server: "fake", prompt: "hello", key: "chat", sessionKey: "chat" })
+    const setModes = () => rpcRequests(rpcLog).then((requests) => requests.filter((request) => request.method === "session/set_mode"))
+    expect((await setModes()).map((request) => request.params?.modeId)).toEqual(["plan"])
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+
+    await instance.setSessionMode("fake", "chat", "acceptEdits")
+    expect((await setModes()).map((request) => request.params?.modeId)).toEqual(["plan", "acceptEdits"])
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("acceptEdits")
+
+    await expect(instance.setSessionMode("fake", "chat", "yolo")).rejects.toThrow('fake has no mode "yolo"')
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("follows a mode change the agent reports itself", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "switch mode to plan", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("an agent without modes reports none", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "hello", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")).toBeUndefined()
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("does not save a failed live mode switch for later replacement sessions", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({
+    defaultCwd: dir,
+    maxSessions: 1,
+    agentArgs: ["--modes", "--reject-mode", "plan", "--rpc-log", rpcLog],
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "hello", key: "chat", sessionKey: "chat" })
+    await expect(instance.setSessionMode("fake", "chat", "plan")).rejects.toThrow("mode plan rejected")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
+
+    // Evicting and opening a new session must not replay the rejected mode.
+    await instance.run({ server: "fake", prompt: "evict", key: "other", sessionKey: "other" })
+    const turn = await instance.run({ server: "fake", prompt: "after", key: "chat", sessionKey: "chat" })
+    expect(turn.text).toBe("got:after")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("surfaces failure when applying a deferred mode choice before prompting, and recovers on the next turn", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--reject-mode", "plan", "--rpc-log", rpcLog],
+  })
+  try {
+    await instance.initialize()
+    await instance.setSessionMode("fake", "chat", "plan")
+    await expect(
+      instance.run({ server: "fake", prompt: "do not run in default", key: "chat", sessionKey: "chat" }),
+    ).rejects.toThrow("mode plan rejected")
+    const promptsBefore = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/prompt")
+    expect(promptsBefore).toEqual([])
+
+    // The rejected deferred override is cleared so the next prompt can proceed.
+    const next = await instance.run({ server: "fake", prompt: "recovered", key: "chat", sessionKey: "chat" })
+    expect(next.text).toBe("got:recovered")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("keeps a deferred mode choice when the agent exits while applying it", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--exit-on-mode-once", join(dir, "exited")],
+  })
+  try {
+    await instance.initialize()
+    await instance.setSessionMode("fake", "chat", "plan")
+    await expect(instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })).rejects.toThrow()
+
+    const retry = await instance.run({ server: "fake", prompt: "retry", key: "chat", sessionKey: "chat" })
+    expect(retry.text).toBe("got:retry")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("a mode switch queued behind a session that fails to open is kept for the next one", async () => {
+  const dir = await cwd()
+  let failLease = true
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes"],
+    mcp: {
+      async prepare() {
+        return {
+          async open() {
+            await wait(80)
+            if (failLease) throw new Error("lease failed")
+            return { servers: [], release() {} }
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    const turn = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(20)
+    const mode = instance.setSessionMode("fake", "chat", "plan")
+    const [turnResult, modeResult] = await Promise.allSettled([turn, mode])
+    expect(turnResult.status === "rejected" && String(turnResult.reason)).toContain("lease failed")
+    expect(modeResult.status === "fulfilled" && modeResult.value?.currentModeId).toBe("plan")
+
+    failLease = false
+    await instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("keeps an explicit mode choice over the server default after a restart", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { sessionStore } = store()
+  const options = {
+    defaultCwd: dir,
+    sessions: sessionStore,
+    mode: "acceptEdits",
+    agentArgs: ["--modes", "--sessions-file", sessionsFile, "--rpc-log", rpcLog],
+  }
+  const first = manager(options)
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+  await rm(rpcLog, { force: true })
+
+  const second = manager(options)
+  try {
+    await second.instance.initialize()
+    await second.instance.run({ server: "fake", prompt: { fresh: "fresh", reused: "resumed" }, key: "chat", sessionKey: "chat" })
+    const setModes = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/set_mode")
+    expect(setModes.map((request) => request.params?.modeId)).not.toContain("acceptEdits")
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a mode switch during an MCP scope replacement reaches the replacement session", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  let scope: string | undefined
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-set-mode", "plan", "--rpc-log", rpcLog],
+    mcp: {
+      async prepare() {
+        return {
+          scope,
+          async open() {
+            return { servers: [], release() {} }
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await instance.setSessionMode("fake", "chat", "plan")
+    scope = "review"
+    const turn = instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat" })
+    // The replacement is applying `plan`, which the agent answers slowly.
+    expect(
+      await until(async () =>
+        (await rpcRequests(rpcLog)).filter((request) => request.method === "session/set_mode").length >= 2,
+      ),
+    ).toBe(true)
+    await instance.setSessionMode("fake", "chat", "acceptEdits")
+    expect((await turn).text).toBe("got:second")
+
+    const requests = await rpcRequests(rpcLog)
+    const prompt = requests.filter((request) => request.method === "session/prompt").at(-1)!
+    const lastSet = requests
+      .slice(0, requests.indexOf(prompt))
+      .filter((request) => request.method === "session/set_mode" && request.params?.sessionId === prompt.params?.sessionId)
+      .at(-1)
+    expect(lastSet?.params?.modeId).toBe("acceptEdits")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("acceptEdits")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("a turn during a failed session's close waits for it instead of resuming the closing session", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const { instance } = manager({
+    defaultCwd: dir,
+    sessions: sessionStore,
+    agentArgs: ["--modes", "--reject-mode", "plan", "--delay-close", "200", "--sessions-file", sessionsFile],
+  })
+  try {
+    await instance.initialize()
+    await instance.setSessionMode("fake", "chat", "plan")
+    const first = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(80)
+    const second = instance.run({ server: "fake", prompt: { fresh: "second", reused: "second" }, key: "chat", sessionKey: "chat" })
+    const [firstResult, secondResult] = await Promise.allSettled([first, second])
+    expect(firstResult.status === "rejected" && String(firstResult.reason)).toContain("mode plan rejected")
+    if (secondResult.status === "rejected") expect(String(secondResult.reason)).toContain("mode plan rejected")
+    else expect(secondResult.value.text).toBe("got:second")
+
+    const third = await instance.run({ server: "fake", prompt: { fresh: "third", reused: "third" }, key: "chat", sessionKey: "chat" })
+    expect(third.text).toBe("got:third")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("keeps a restored session resumable when the agent exits while applying the saved mode", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const first = manager({ defaultCwd: dir, sessions: sessionStore, agentArgs: ["--modes", "--sessions-file", sessionsFile] })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  const second = manager({
+    defaultCwd: dir,
+    sessions: sessionStore,
+    agentArgs: ["--modes", "--sessions-file", sessionsFile, "--exit-on-mode-once", join(dir, "exited")],
+  })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await expect(second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })).rejects.toThrow()
+    const retry = await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(retry.text).toBe("got:resumed")
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("reports the stored mode choice before the first turn after a restart", async () => {
+  const dir = await cwd()
+  const { sessionStore } = store()
+  const options = { defaultCwd: dir, sessions: sessionStore, mode: "acceptEdits", agentArgs: ["--modes"] }
+  const first = manager(options)
+  await first.instance.initialize()
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  const second = manager(options)
+  try {
+    await second.instance.initialize()
+    expect((await second.instance.loadSessionModes("fake", "chat"))?.currentModeId).toBe("plan")
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a mode switch while a replacement opens its MCP lease reaches the replacement session", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  let scope: string | undefined
+  let opening = false
+  const { instance } = manager({
+    defaultCwd: dir,
+    // The outgoing session acknowledges the switch only after the replacement has been swapped in.
+    agentArgs: ["--modes", "--delay-set-mode", "plan", "--set-mode-delay", "400", "--rpc-log", rpcLog],
+    mcp: {
+      async prepare() {
+        const current = scope
+        return {
+          scope: current,
+          async open() {
+            if (current) {
+              opening = true
+              await wait(150)
+            }
+            return { servers: [], release() {} }
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    scope = "review"
+    const turn = instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat" })
+    expect(await until(() => opening)).toBe(true)
+    await instance.setSessionMode("fake", "chat", "plan")
+    expect((await turn).text).toBe("got:second")
+
+    const requests = await rpcRequests(rpcLog)
+    const prompt = requests.filter((request) => request.method === "session/prompt").at(-1)!
+    const lastSet = requests
+      .slice(0, requests.indexOf(prompt))
+      .filter((request) => request.method === "session/set_mode" && request.params?.sessionId === prompt.params?.sessionId)
+      .at(-1)
+    expect(lastSet?.params?.modeId).toBe("plan")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("concurrent mode switches apply in order, so the later choice wins", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-set-mode", "plan", "--set-mode-delay", "200"],
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    const toPlan = instance.setSessionMode("fake", "chat", "plan")
+    const back = instance.setSessionMode("fake", "chat", "default")
+    await Promise.all([toPlan, back])
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("an agent exit while applying the server's default mode keeps the stored session", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const base = { defaultCwd: dir, sessions: sessionStore, mode: "plan" }
+  const first = manager({ ...base, agentArgs: ["--modes", "--sessions-file", sessionsFile] })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.stop()
+
+  const second = manager({
+    ...base,
+    agentArgs: ["--modes", "--sessions-file", sessionsFile, "--exit-on-mode-once", join(dir, "exited")],
+  })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await expect(second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })).rejects.toThrow()
+    const retry = await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(retry.text).toBe("got:resumed")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a restored session whose saved mode is refused stays resumable", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const first = manager({ defaultCwd: dir, sessions: sessionStore, agentArgs: ["--modes", "--sessions-file", sessionsFile] })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  const second = manager({
+    defaultCwd: dir,
+    sessions: sessionStore,
+    agentArgs: ["--modes", "--sessions-file", sessionsFile, "--reject-mode", "plan"],
+  })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await expect(second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })).rejects.toThrow(
+      "mode plan rejected",
+    )
+    const retry = await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(retry.text).toBe("got:resumed")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a turn waiting behind a slow mode switch can be cancelled at once", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-set-mode", "plan", "--set-mode-delay", "600"],
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    const switching = instance.setSessionMode("fake", "chat", "plan")
+    const controller = new AbortController()
+    const turn = instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat", signal: controller.signal })
+    await wait(50)
+    const cancelledAt = Date.now()
+    controller.abort()
+    expect((await turn).stopReason).toBe("cancelled")
+    expect(Date.now() - cancelledAt).toBeLessThan(300)
+    await switching
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("follows the agent's mode on a resumed session that reported no modes", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const options = { defaultCwd: dir, sessions: sessionStore, agentArgs: ["--modes", "--sessions-file", sessionsFile] }
+  const first = manager(options)
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "default")
+  await first.instance.stop()
+
+  const second = manager(options)
+  try {
+    await second.instance.initialize()
+    // The fake agent's session/load reports no modes, as ACP allows.
+    await second.instance.run({ server: "fake", prompt: { fresh: "x", reused: "resumed" }, key: "chat", sessionKey: "chat" })
+    await second.instance.run({
+      server: "fake",
+      prompt: { fresh: "switch mode to plan", reused: "switch mode to plan" },
+      key: "chat",
+      sessionKey: "chat",
+    })
+    const modes = second.instance.sessionModes("fake", "chat")
+    expect(modes?.currentModeId).toBe("plan")
+    expect(modes?.availableModes.map((mode) => mode.id)).toContain("acceptEdits")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("reading modes does not wait for a session that is still opening", async () => {
+  const dir = await cwd()
+  const { sessionStore } = store()
+  const { instance } = manager({
+    defaultCwd: dir,
+    sessions: sessionStore,
+    agentArgs: ["--modes"],
+    mcp: {
+      async prepare() {
+        return {
+          async open() {
+            await wait(600)
+            return { servers: [], release() {} }
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    const turn = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(30)
+    const startedAt = Date.now()
+    await instance.loadSessionModes("fake", "chat")
+    expect(Date.now() - startedAt).toBeLessThan(300)
+    await turn
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("a mode the agent reports right after acknowledging a switch wins", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes", "--mode-then", "acceptEdits", "--rpc-log", rpcLog] })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await instance.setSessionMode("fake", "chat", "plan")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("acceptEdits")
+    // Choosing plan again must reach the agent, which is no longer in plan.
+    await instance.setSessionMode("fake", "chat", "plan")
+    const setModes = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/set_mode")
+    expect(setModes.map((request) => request.params?.modeId)).toEqual(["plan", "plan"])
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("reports a current mode the agent names without a catalog, with nothing to switch to", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "switch mode to plan", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")).toEqual({ currentModeId: "plan", availableModes: [] })
+    await expect(instance.setSessionMode("fake", "chat", "plan")).rejects.toThrow("has not reported any session modes")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("retries a stored mode choice that could not be read when the session opened", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const base = { defaultCwd: dir, mode: "acceptEdits", agentArgs: ["--modes", "--sessions-file", sessionsFile] }
+  const first = manager({ ...base, sessions: sessionStore })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  // The first read of the stored mode fails, as a store that is briefly unavailable would.
+  let failed = false
+  const flaky: AcpSessionStore = {
+    ...sessionStore,
+    async get(key) {
+      if (key.startsWith("\u0001mode") && !failed) {
+        failed = true
+        throw new Error("store unavailable")
+      }
+      return sessionStore.get(key)
+    },
+  }
+  const second = manager({ ...base, sessions: flaky })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(failed).toBe(true)
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a stored mode read during a cancelled turn is applied on the next turn", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const base = { defaultCwd: dir, mode: "acceptEdits", agentArgs: ["--modes", "--sessions-file", sessionsFile] }
+  const first = manager({ ...base, sessions: sessionStore })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  // The reads at session opening and in the first turn fail; the next one succeeds, but slowly.
+  let modeReads = 0
+  const flaky: AcpSessionStore = {
+    ...sessionStore,
+    async get(key) {
+      if (key.startsWith(MODE_KEY_PREFIX)) {
+        modeReads += 1
+        if (modeReads <= 2) throw new Error("store unavailable")
+        if (modeReads === 3) await wait(200)
+      }
+      return sessionStore.get(key)
+    },
+  }
+  const second = manager({ ...base, sessions: flaky })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    const controller = new AbortController()
+    const cancelled = second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat", signal: controller.signal })
+    await wait(50)
+    controller.abort()
+    expect((await cancelled).stopReason).toBe("cancelled")
+    await wait(250)
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a stored mode read by a failed switch is still applied to the open session", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const base = { defaultCwd: dir, mode: "acceptEdits", agentArgs: ["--modes", "--sessions-file", sessionsFile] }
+  const first = manager({ ...base, sessions: sessionStore })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  let modeReads = 0
+  const flaky: AcpSessionStore = {
+    ...sessionStore,
+    async get(key) {
+      // Unreadable at session opening and in the first turn's retry.
+      if (key.startsWith(MODE_KEY_PREFIX) && ++modeReads <= 2) throw new Error("store unavailable")
+      return sessionStore.get(key)
+    },
+  }
+  const second = manager({ ...base, sessions: flaky })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    // This switch fails, but only after it has read the stored choice.
+    await expect(second.instance.setSessionMode("fake", "chat", "nope")).rejects.toThrow('no mode "nope"')
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a stored mode read elsewhere while the session is set up is still applied before the prompt", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const base = { defaultCwd: dir, mode: "acceptEdits", agentArgs: ["--modes", "--sessions-file", sessionsFile] }
+  const first = manager({ ...base, sessions: sessionStore })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  // The read at setup fails, and storing the session waits until a picker has read the choice meanwhile.
+  let modeReads = 0
+  let releaseStore = () => {}
+  let storing = false
+  const gated: AcpSessionStore = {
+    ...sessionStore,
+    async get(key) {
+      if (key.startsWith(MODE_KEY_PREFIX) && ++modeReads === 1) throw new Error("store unavailable")
+      return sessionStore.get(key)
+    },
+    async set(key, value) {
+      if (!key.startsWith(MODE_KEY_PREFIX) && !storing) {
+        storing = true
+        await new Promise<void>((resolve) => (releaseStore = resolve))
+      }
+      return sessionStore.set(key, value)
+    },
+  }
+  const second = manager({ ...base, sessions: gated })
+  try {
+    await second.instance.initialize()
+    const turn = second.instance.run({ server: "fake", prompt: { fresh: "fresh", reused: "resumed" }, key: "chat", sessionKey: "chat" })
+    expect(await until(() => storing)).toBe(true)
+    expect((await second.instance.loadSessionModes("fake", "chat"))?.currentModeId).toBe("plan")
+    releaseStore()
+    await turn
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("records a mode catalog that first appears on a replacement session", async () => {
+  const dir = await cwd()
+  let scope: string | undefined
+  const { instance } = manager({
+    defaultCwd: dir,
+    // sess-1 is discovery and sess-2 the first session; only the replacement, sess-3, reports modes.
+    agentArgs: ["--modes-from", "3"],
+    mcp: {
+      async prepare() {
+        return {
+          scope,
+          async open() {
+            return { servers: [], release() {} }
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    expect(instance.get("fake")?.modes).toBeUndefined()
+    scope = "review"
+    await instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat" })
+    expect(instance.get("fake")?.modes?.availableModes.map((mode) => mode.id)).toContain("plan")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("a stopped manager refuses mode switches", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })
+  await instance.initialize()
+  await instance.stop()
+  await expect(instance.setSessionMode("fake", "chat", "plan")).rejects.toThrow("stopped")
+})
+
+test("rejects setSessionMode when the agent has not reported any session modes", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    await expect(instance.setSessionMode("fake", "chat", "plan")).rejects.toThrow("has not reported any session modes yet")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("applies a mode switch requested while the ACP session is still opening before the first prompt", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-new-session", "120", "--rpc-log", rpcLog],
+  })
+  try {
+    await instance.initialize()
+    const turnPromise = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(30)
+    const modePromise = instance.setSessionMode("fake", "chat", "plan")
+    const [turn, modes] = await Promise.all([turnPromise, modePromise])
+    expect(turn.text).toBe("got:first")
+    expect(modes?.currentModeId).toBe("plan")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+
+    const methods = (await rpcRequests(rpcLog)).map((request) => request.method)
+    const setModeIdx = methods.indexOf("session/set_mode")
+    const promptIdx = methods.indexOf("session/prompt")
+    expect(setModeIdx).toBeGreaterThan(-1)
+    expect(setModeIdx).toBeLessThan(promptIdx)
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("records an explicit selection of the already-active mode without a redundant RPC", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({ defaultCwd: dir, maxSessions: 1, agentArgs: ["--modes", "--rpc-log", rpcLog] })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "switch mode to plan", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+
+    const setModes = () => rpcRequests(rpcLog).then((requests) => requests.filter((request) => request.method === "session/set_mode"))
+    await instance.setSessionMode("fake", "chat", "plan")
+    expect(await setModes()).toEqual([])
+
+    // Evicting and opening a new session carries the explicit preference forward.
+    await instance.run({ server: "fake", prompt: "evict", key: "other", sessionKey: "other" })
+    await instance.run({ server: "fake", prompt: "still plan", key: "chat", sessionKey: "chat" })
+    expect((await setModes()).map((request) => request.params?.modeId)).toEqual(["plan"])
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
   } finally {
     await instance.stop()
   }
