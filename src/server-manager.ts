@@ -1219,8 +1219,10 @@ export class AcpServerManager {
           selecting = true
           await this.select(state, pooled, { model, effort }, poolKey, catalog)
           // A stored choice that could not be read when the session opened is retried before each prompt.
-          if (this.sessions && !this.modeOverridesLoaded.has(k)) {
+          if (this.sessions && !this.modeOverridesLoaded.has(k) && !input.signal?.aborted) {
             await this.loadModeOverride(k)
+            this.assertLive()
+            if (pooled.broken || input.signal?.aborted) return
             if (this.modeOverridesLoaded.has(k) && this.modeOverrides.has(k)) {
               await this.applySessionMode(pooled.server, pooled.key, pooled.client, pooled.sessionId)
             }
