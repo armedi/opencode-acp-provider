@@ -684,6 +684,8 @@ export class AcpServerManager {
       lease?.release()
       throw new Error("ACP server manager is stopped")
     }
+    // The catalog may first appear here, and the mode command is listed only once it is known.
+    this.recordModes(state, pooled.client, session.sessionId)
     try {
       await this.applySessionMode(pooled.server, pooled.key, pooled.client, session.sessionId, state.config.mode)
       await this.applyEffort(state, pooled.client, session.sessionId, selection.model, selection.effort)
@@ -1216,6 +1218,13 @@ export class AcpServerManager {
           if (input.signal?.aborted) return
           selecting = true
           await this.select(state, pooled, { model, effort }, poolKey, catalog)
+          // A stored choice that could not be read when the session opened is retried before each prompt.
+          if (this.sessions && !this.modeOverridesLoaded.has(k)) {
+            await this.loadModeOverride(k)
+            if (this.modeOverridesLoaded.has(k) && this.modeOverrides.has(k)) {
+              await this.applySessionMode(pooled.server, pooled.key, pooled.client, pooled.sessionId)
+            }
+          }
         })
         // A turn cancelled while its step is still queued stops waiting, and the step then does nothing.
         // Once selection has started it may be swapping the session, so the turn keeps this queue until
