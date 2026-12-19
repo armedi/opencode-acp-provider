@@ -51,6 +51,8 @@ let nextRequest = 1000
 
 const runningTurns = new Map()
 
+const closedSessions = new Set()
+
 function argument(name) {
   const index = process.argv.indexOf(name)
   return index >= 0 ? process.argv[index + 1] : undefined
@@ -175,15 +177,40 @@ function handle(message) {
           availableCommands,
         })
       }
-      // `--commands-first` advertises before the response, so the client sees a
-      // session id through a notification before `session/new` returns it.
-      if (process.argv.includes("--commands-first")) advertiseCommands()
-      send({
-        jsonrpc: "2.0",
-        id: message.id,
-        result: { sessionId, configOptions: process.argv.includes("--no-model-selector") ? [] : optionsFor(sessionId) },
-      })
-      if (!process.argv.includes("--commands-first")) advertiseCommands()
+      const reply = () => {
+        // `--commands-first` advertises before the response, so the client sees a
+        // session id through a notification before `session/new` returns it.
+        if (process.argv.includes("--commands-first")) advertiseCommands()
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            sessionId,
+            configOptions: process.argv.includes("--no-model-selector") ? [] : optionsFor(sessionId),
+            // `--modes-from N` reports modes only from session N on, as an agent whose catalog appears late.
+            ...(process.argv.includes("--modes") ||
+              (argument("--modes-from") && Number(String(sessionId).split("-")[1]) >= Number(argument("--modes-from")))
+              ? {
+                  modes: {
+                    currentModeId: "default",
+                    availableModes: [
+                      { id: "default", name: "Default", description: "Ask before edits" },
+                      { id: "acceptEdits", name: "Accept Edits" },
+                      { id: "plan", name: "Plan Mode" },
+                    ],
+                  },
+                }
+              : {}),
+          },
+        })
+        if (!process.argv.includes("--commands-first")) advertiseCommands()
+      }
+      const newSessionDelay = Number(argument("--delay-new-session") ?? 0)
+      if (newSessionDelay > 0 && sessionId !== "sess-1") {
+        setTimeout(reply, newSessionDelay)
+      } else {
+        reply()
+      }
       return
     }
     case "session/resume":
@@ -247,14 +274,55 @@ function handle(message) {
       return send({ jsonrpc: "2.0", id: message.id, result: { configOptions: optionsFor(sessionId) } })
     }
     case "session/set_mode":
+      if (argument("--exit-on-mode-once") && !existsSync(argument("--exit-on-mode-once"))) {
+        writeFileSync(argument("--exit-on-mode-once"), "")
+        process.exit(1)
+      }
+      if (argument("--reject-mode") && message.params?.modeId === argument("--reject-mode")) {
+        return send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: `mode ${message.params.modeId} rejected` } })
+      }
+      if (argument("--delay-set-mode") && message.params?.modeId === argument("--delay-set-mode")) {
+        return setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: {} }), Number(argument("--set-mode-delay") ?? 150))
+      }
+      if (argument("--mode-then")) {
+        // Acknowledge, then change mode on its own, in one write so the client reads both together.
+        const reply = { jsonrpc: "2.0", id: message.id, result: {} }
+        const changed = {
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: message.params?.sessionId,
+            update: { sessionUpdate: "current_mode_update", currentModeId: argument("--mode-then") },
+          },
+        }
+        return process.stdout.write(`${JSON.stringify(reply)}\n${JSON.stringify(changed)}\n`)
+      }
+      return send({ jsonrpc: "2.0", id: message.id, result: {} })
     case "session/close":
+      if (argument("--delay-close")) {
+        // The agent forgets the session only when the late close lands, even if it was loaded again meanwhile.
+        return setTimeout(() => {
+          closedSessions.add(message.params?.sessionId)
+          send({ jsonrpc: "2.0", id: message.id, result: {} })
+        }, Number(argument("--delay-close")))
+      }
       return send({ jsonrpc: "2.0", id: message.id, result: {} })
     case "session/prompt": {
       const sessionId = message.params?.sessionId
+      if (closedSessions.has(sessionId)) {
+        return send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: `unknown session ${sessionId}` } })
+      }
       const text = (message.params?.prompt ?? [])
         .filter((block) => block?.type === "text")
         .map((block) => block.text)
         .join("\n")
+
+      const switchTo = /^switch mode to (\S+)$/.exec(text)
+      if (switchTo) {
+        update(sessionId, { sessionUpdate: "current_mode_update", currentModeId: switchTo[1] })
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "switched" } })
+        return send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
+      }
 
       if (process.argv.includes("--echo-history")) {
         const prompts = sessionPrompts.get(sessionId) ?? []
@@ -502,6 +570,7 @@ function handle(message) {
       }
       if (text === "/compact") {
         update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Compacted ${sessionId}.` } })
+        update(sessionId, { sessionUpdate: "usage_update", used: 3, size: 200 })
         return send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
       }
       if (/\bdirectories\b/i.test(text)) {
@@ -585,7 +654,10 @@ function handle(message) {
       update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } })
       update(sessionId, { sessionUpdate: "usage_update", used: 12, size: 200 })
 
-      setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } }), 5)
+      const usage = process.argv.includes("--turn-usage")
+        ? { usage: { inputTokens: 90, outputTokens: 30, thoughtTokens: 8, cachedReadTokens: 40, totalTokens: 120 } }
+        : {}
+      setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn", ...usage } }), 5)
       return
     }
     default:

@@ -437,3 +437,74 @@ async function waitFor(predicate: () => boolean, attempts = 50) {
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }
+
+test("lists a mode command for an agent that reports modes, handled by the plugin", async () => {
+  const manager = await managerWithCommands(["--modes"])
+  const { ctx, added, prompts } = context({
+    sessionModel: { providerID: "acp-fake", id: "fast" },
+  })
+  const bridge = await createCommandBridge({
+    ctx,
+    manager,
+    serverForProvider: (providerID) => (providerID === "acp-fake" ? "fake" : undefined),
+    log: () => {},
+  })
+  try {
+    expect(added.map((command) => command.name)).toEqual(["fake:mode", "fake:compact"])
+    const mode = added.find((command) => command.name === "fake:mode")!
+    await mode.execute({ sessionID: "ses-1", prompt: { text: "plan" }, delivery: "queue" })
+    // Handled locally: nothing is sent to the agent as a prompt.
+    expect(prompts).toEqual([])
+    expect(manager.sessionModes("fake", "ses-1")?.currentModeId).toBe("plan")
+  } finally {
+    await bridge.close()
+    await manager.stop()
+  }
+})
+
+test("preserves an agent's native /mode command when it reports no modes catalog, including across cache reload", async () => {
+  const storage = new Map<string, unknown>()
+  const first = await managerWithCommands()
+  first.get("fake")!.commands = [
+    { name: "mode", description: "Native mode switcher" },
+    { name: "compact", description: "Summarize the conversation so far" },
+  ]
+  const before = context({ storage, sessionModel: { providerID: "acp-fake", id: "fast" } })
+  const firstBridge = await createCommandBridge({
+    ctx: before.ctx,
+    manager: first,
+    serverForProvider: (providerID) => (providerID === "acp-fake" ? "fake" : undefined),
+    log: () => {},
+  })
+  try {
+    expect(before.added.map((command) => command.name)).toEqual(["fake:mode", "fake:compact"])
+    const mode = before.added.find((command) => command.name === "fake:mode")!
+    await mode.execute({ sessionID: "ses-1", prompt: { text: "plan" }, delivery: "queue" })
+    expect(before.prompts).toEqual([{ sessionID: "ses-1", text: "/mode plan", delivery: "queue" }])
+  } finally {
+    await firstBridge.close()
+    await first.stop()
+  }
+
+  // Reload from cache before the agent starts: still forwarded, not treated as a local mode command.
+  const second = new AcpServerManager({
+    servers: [{ id: "fake", command: [process.execPath, agent], autoApprove: true }],
+    defaultCwd: await tempDir(),
+  })
+  const after = context({ storage, sessionModel: { providerID: "acp-fake", id: "fast" } })
+  const secondBridge = await createCommandBridge({
+    ctx: after.ctx,
+    manager: second,
+    serverForProvider: (providerID) => (providerID === "acp-fake" ? "fake" : undefined),
+    log: () => {},
+  })
+  try {
+    expect(after.added.map((command) => command.name)).toEqual(["fake:mode", "fake:compact"])
+    const mode = after.added.find((command) => command.name === "fake:mode")!
+    await mode.execute({ sessionID: "ses-1", prompt: { text: "fast" }, delivery: "queue" })
+    expect(after.prompts).toEqual([{ sessionID: "ses-1", text: "/mode fast", delivery: "queue" }])
+  } finally {
+    await secondBridge.close()
+    await second.stop()
+  }
+})

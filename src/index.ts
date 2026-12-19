@@ -24,6 +24,8 @@ import { createCommandBridge } from "./commands.ts"
 import { effortLevels, readInventory, writeInventory, type AcpInventory } from "./inventory.ts"
 import { debugLog } from "./debug.ts"
 import { agentName, errorMessage } from "./util.ts"
+import { AcpProviderRpc, type AcpSessionState } from "./rpc.ts"
+import { findMode } from "./modes.ts"
 
 type LogLevel = "debug" | "info" | "warn" | "error"
 
@@ -67,6 +69,12 @@ interface AcpPluginOptions {
   promptTimeoutMs?: number
   /** Show ACP tool calls as inline transcript lines when the server cannot render native tool cards. Defaults to "inline"; "off" hides them. */
   toolCallDisplay?: "off" | "inline"
+  /**
+   * Report each turn's tokens to OpenCode: the agent's context occupancy (last `usage_update`) as input tokens and
+   * the turn's output, reasoning and cache tokens. Defaults to false. The input figure is the context size, so
+   * OpenCode's context meter is right but summed spend over-counts; ACP models have no prices, so no cost is shown.
+   */
+  reportUsage?: boolean
   /** Expose OpenCode tools to ACP agents through an MCP bridge. Defaults to true. */
   mcp?: boolean
   /** Expose the agents' own slash commands as namespaced OpenCode commands. Defaults to true. */
@@ -269,7 +277,47 @@ export default Plugin.define({
       }
     }
 
+    let stateRpc: Awaited<ReturnType<typeof ctx.rpc.register<typeof AcpProviderRpc>>> | undefined
+    const stateEmits = new Map<string, Promise<void>>()
+    const describeState = (sessionID: string, server: string | undefined): AcpSessionState => {
+      const state = server ? manager.get(server) : undefined
+      if (!server || !state) {
+        return { sessionID, server: null, agent: null, connected: false, busy: false, modes: null, context: null }
+      }
+      return { sessionID, server, agent: agentName(state.config), ...manager.sessionState(server, sessionID) }
+    }
+
     manager = new AcpServerManager({
+      onSessionState: (server, key) => {
+        if (disposed || !stateRpc) return
+        // The state as of this change: a short turn can finish before the checks below, and reading it
+        // afterwards would report its start and end both as idle.
+        const snapshot = describeState(key, server)
+        // Fill in the stored mode later only if it was still unread now; a choice made meanwhile belongs to a
+        // later event.
+        const storedModeUnread = !snapshot.connected && !manager.modeChoiceLoaded(server, key)
+        // Chained per conversation so events keep their order across the async checks below.
+        const previous = stateEmits.get(key) ?? Promise.resolve()
+        const next = previous.then(async () => {
+          if (disposed || !stateRpc) return
+          // A pool of a server the conversation has since left must not overwrite its current state.
+          const session = await ctx.session.get({ sessionID: key as never }).catch(() => undefined)
+          const providerID = session?.model?.providerID
+          if (session && (!providerID || serverForProvider.get(providerID) !== server)) return
+          // Before the conversation reconnects, its mode is the stored choice.
+          if (storedModeUnread) {
+            const modes = await manager.loadSessionModes(server, key).catch(() => undefined)
+            if (modes) snapshot.modes = modes
+          }
+          const rpc = stateRpc
+          if (disposed || !rpc) return
+          await rpc.events.emit("stateChanged", snapshot as unknown as Readonly<Record<string, unknown>>).catch(() => {})
+        })
+        stateEmits.set(key, next)
+        void next.finally(() => {
+          if (stateEmits.get(key) === next) stateEmits.delete(key)
+        })
+      },
       servers,
       defaultCwd: ctx.location.directory,
       log,
@@ -501,6 +549,7 @@ export default Plugin.define({
         token: shimToken,
         includeSystem: options.includeSystem === true,
         toolCallDisplay: options.toolCallDisplay,
+        reportUsage: options.reportUsage === true,
         historyTurns: options.historyTurns,
         historyChars: options.historyChars,
         maxBodyBytes: options.maxBodyBytes,
@@ -571,10 +620,40 @@ export default Plugin.define({
             manager,
             serverForProvider: (providerID) => serverForProvider.get(providerID),
             log,
+            localService: () => readLocalService(),
           })
         } catch (error) {
           commandBridge = undefined
           log("warn", `ACP commands disabled: ${errorMessage(error)}`)
+        }
+      }
+
+      // GUI clients read and switch a conversation's ACP status through this RPC.
+      if (typeof ctx.rpc?.register === "function") {
+        const stateFor = async (sessionID: string) => {
+          const session = await ctx.session.get({ sessionID: sessionID as never }).catch(() => undefined)
+          const providerID = session?.model?.providerID
+          const server = providerID ? serverForProvider.get(providerID) : undefined
+          // A conversation without a live ACP session still reports the mode stored for it.
+          if (server && manager.get(server)) await manager.loadSessionModes(server, sessionID)
+          return describeState(sessionID, server)
+        }
+        try {
+          stateRpc = await ctx.rpc.register(AcpProviderRpc, {
+            getState: async (input) => stateFor((input as { sessionID: string }).sessionID),
+            setMode: async (input) => {
+              const { sessionID, mode } = input as { sessionID: string; mode: string }
+              const current = await stateFor(sessionID)
+              if (!current.server) throw new Error(`Session ${sessionID} is not using an ACP model`)
+              const modes = manager.sessionModes(current.server, sessionID)
+              const modeId = modes ? findMode(modes, mode)?.id ?? mode : mode
+              await manager.setSessionMode(current.server, sessionID, modeId)
+              return stateFor(sessionID)
+            },
+          })
+          registrations.push(stateRpc)
+        } catch (error) {
+          log("warn", `ACP state RPC disabled: ${errorMessage(error)}`)
         }
       }
 

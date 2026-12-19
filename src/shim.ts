@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { randomUUID } from "node:crypto"
 import type { AcpServerManager } from "./server-manager.ts"
-import type { SessionUpdate } from "./acp-client.ts"
+import type { AcpTurnUsage, SessionUpdate } from "./acp-client.ts"
 import { applyToolUpdate, planToToolState, type AcpToolState } from "./acp-tools.ts"
 import { buildPrompts, historyLimits, isAuxiliaryRequest, type ChatMessage } from "./prompt.ts"
 import { BodyTooLargeError, endFailedResponse, errorMessage, listenLocal, readBody } from "./util.ts"
@@ -30,6 +30,66 @@ export interface ShimOptions {
    * drops their connections. Defaults to 30 minutes, matching one ACP turn.
    */
   drainTimeoutMs?: number
+  /** Add each turn's token usage to the final chunk. Defaults to false. */
+  reportUsage?: boolean
+}
+
+/**
+ * A turn's ACP usage in the chat-completions `usage` shape.
+ *
+ * OpenCode sums `input + output + reasoning + cache.read + cache.write` for context occupancy.
+ * When `usage_update` supplied a `contextUsed` snapshot, emit only that occupancy so turn-wide
+ * output/cache counters (spanning multiple model calls and overlapping with `contextUsed`) do not
+ * inflate the context count.
+ */
+export function openAiUsage(usage: AcpTurnUsage | undefined) {
+  if (!usage) return undefined
+  if (usage.contextUsed !== undefined) {
+    return {
+      prompt_tokens: usage.contextUsed,
+      completion_tokens: 0,
+      total_tokens: usage.contextUsed,
+    }
+  }
+  const rawInput = usage.inputTokens
+  const completion = usage.outputTokens
+  if (rawInput === undefined && completion === undefined) return undefined
+  const cacheTotal = (usage.cachedReadTokens ?? 0) + (usage.cachedWriteTokens ?? 0)
+  // Some adapters (e.g. Claude) report `inputTokens` as uncached-only while including cache tokens in `totalTokens`.
+  let prompt = rawInput
+  if (rawInput !== undefined && cacheTotal > 0 && usage.totalTokens !== undefined) {
+    const out = completion ?? 0
+    const outWithThought = out + (usage.thoughtTokens ?? 0)
+    const inclusiveDist = Math.min(Math.abs(usage.totalTokens - (rawInput + out)), Math.abs(usage.totalTokens - (rawInput + outWithThought)))
+    const separateDist = Math.min(
+      Math.abs(usage.totalTokens - (rawInput + cacheTotal + out)),
+      Math.abs(usage.totalTokens - (rawInput + cacheTotal + outWithThought)),
+    )
+    if (separateDist < inclusiveDist) prompt = rawInput + cacheTotal
+  }
+  const cached =
+    usage.cachedReadTokens !== undefined && prompt !== undefined && usage.cachedReadTokens <= prompt
+      ? usage.cachedReadTokens
+      : undefined
+  const cacheWrite =
+    usage.cachedWriteTokens !== undefined && prompt !== undefined && (cached ?? 0) + usage.cachedWriteTokens <= prompt
+      ? usage.cachedWriteTokens
+      : undefined
+  const promptDetails = {
+    ...(cached !== undefined ? { cached_tokens: cached } : {}),
+    ...(cacheWrite !== undefined ? { cache_write_tokens: cacheWrite } : {}),
+  }
+  const reasoning =
+    usage.thoughtTokens !== undefined && completion !== undefined && usage.thoughtTokens <= completion
+      ? usage.thoughtTokens
+      : undefined
+  return {
+    prompt_tokens: prompt ?? 0,
+    completion_tokens: completion ?? 0,
+    total_tokens: (prompt ?? 0) + (completion ?? 0),
+    ...(Object.keys(promptDetails).length ? { prompt_tokens_details: promptDetails } : {}),
+    ...(reasoning !== undefined ? { completion_tokens_details: { reasoning_tokens: reasoning } } : {}),
+  }
 }
 
 const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
@@ -220,7 +280,7 @@ export async function createShim(options: ShimOptions) {
       if (!res.writableEnded) controller.abort()
     })
 
-    const writeChunk = (delta: Record<string, unknown>, reason: string | null = null) => {
+    const writeChunk = (delta: Record<string, unknown>, reason: string | null = null, usage?: unknown) => {
       if (!stream || res.destroyed || res.writableEnded) return
       res.write(
         `data: ${JSON.stringify({
@@ -229,6 +289,7 @@ export async function createShim(options: ShimOptions) {
           created,
           model: modelID,
           choices: [{ index: 0, delta, finish_reason: reason }],
+          ...(usage ? { usage } : {}),
         })}\n\n`,
       )
     }
@@ -375,8 +436,9 @@ export async function createShim(options: ShimOptions) {
       }
 
       const reason = finishReason(result.stopReason)
+      const usage = options.reportUsage ? openAiUsage(result.usage) : undefined
       if (stream) {
-        writeChunk({}, reason)
+        writeChunk({}, reason, usage)
         if (!res.destroyed && !res.writableEnded) {
           res.write("data: [DONE]\n\n")
           res.end()
@@ -397,6 +459,7 @@ export async function createShim(options: ShimOptions) {
                 finish_reason: reason,
               },
             ],
+            ...(usage ? { usage } : {}),
           }),
         )
       }

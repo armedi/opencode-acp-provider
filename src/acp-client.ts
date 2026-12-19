@@ -26,9 +26,45 @@ export interface SessionUpdate {
   [key: string]: unknown
 }
 
+/**
+ * Token counts for one turn. `contextUsed`/`contextSize` come from the last `usage_update` (how full the context
+ * window is); the rest from the `session/prompt` result's `usage` (what the turn spent).
+ */
+export interface AcpTurnUsage {
+  contextUsed?: number
+  contextSize?: number
+  inputTokens?: number
+  outputTokens?: number
+  thoughtTokens?: number
+  cachedReadTokens?: number
+  cachedWriteTokens?: number
+  totalTokens?: number
+}
+
 export interface PromptResult {
   stopReason: string
   text: string
+  usage?: AcpTurnUsage
+}
+
+const tokenCount = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined)
+
+export function turnUsage(
+  context: { used?: unknown; size?: unknown } | undefined,
+  spent: Record<string, unknown> | undefined,
+) {
+  const usage: AcpTurnUsage = {
+    contextUsed: tokenCount(context?.used),
+    contextSize: tokenCount(context?.size),
+    inputTokens: tokenCount(spent?.inputTokens),
+    outputTokens: tokenCount(spent?.outputTokens),
+    thoughtTokens: tokenCount(spent?.thoughtTokens),
+    cachedReadTokens: tokenCount(spent?.cachedReadTokens),
+    cachedWriteTokens: tokenCount(spent?.cachedWriteTokens),
+    totalTokens: tokenCount(spent?.totalTokens),
+  }
+  const known = Object.entries(usage).filter(([, value]) => value !== undefined)
+  return known.length ? (Object.fromEntries(known) as AcpTurnUsage) : undefined
 }
 
 /** MCP servers the agent should connect to for a session (ACP `session/new`). */
@@ -176,7 +212,38 @@ interface RpcMessage {
 
 type Pending = { resolve: (value: any) => void; reject: (reason: Error) => void; method: string }
 
+/** An ACP session mode, such as `default`, `acceptEdits` or `plan`. */
+export interface AcpMode {
+  id: string
+  name: string
+  description?: string
+}
+
+export interface AcpSessionModes {
+  currentModeId?: string
+  availableModes: AcpMode[]
+}
+
+function parseModes(value: unknown): AcpSessionModes | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const { currentModeId, availableModes } = value as { currentModeId?: unknown; availableModes?: unknown }
+  const modes = Array.isArray(availableModes)
+    ? availableModes.flatMap((mode): AcpMode[] => {
+      if (!mode || typeof mode.id !== "string" || !mode.id) return []
+      return [{
+        id: mode.id,
+        name: typeof mode.name === "string" && mode.name ? mode.name : mode.id,
+        ...(typeof mode.description === "string" && mode.description ? { description: mode.description } : {}),
+      }]
+    })
+    : []
+  // A resume may report only the current mode; the server's catalog fills in the rest.
+  if (modes.length === 0) return typeof currentModeId === "string" && currentModeId ? { currentModeId, availableModes: [] } : undefined
+  return { ...(typeof currentModeId === "string" ? { currentModeId } : {}), availableModes: modes }
+}
+
 interface SessionState {
+  modes?: AcpSessionModes
   cwd: string
   /** Extra directories granted at session/new; readable through client fs. */
   additionalDirectories?: string[]
@@ -215,6 +282,11 @@ interface RequestOptions {
   onAbort?: () => void
   /** How long to wait for a reply after abort before rejecting. Defaults to 5s. */
   abortGraceMs?: number
+  /**
+   * Runs with the result as the reply is read, in order with the agent's notifications; an awaiting caller
+   * resumes only after notifications that arrived in the same read, so state it records there would be stale.
+   */
+  onResult?: (value: any) => void
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
@@ -239,6 +311,8 @@ function sessionParams(options: { mcpServers?: AcpMcpServer[]; additionalDirecto
 export class AcpError extends Error {
   code: number
   data: unknown
+  /** The agent answered the request with this error, as opposed to a timeout, cancel, or exit. */
+  fromAgent = false
   constructor(message: string, code = -32000, data?: unknown) {
     super(message)
     this.name = "AcpError"
@@ -470,7 +544,9 @@ export class AcpClient {
     if (!pending) return
     this.pending.delete(message.id)
     if (message.error) {
-      pending.reject(new AcpError(message.error.message, message.error.code, message.error.data))
+      const error = new AcpError(message.error.message, message.error.code, message.error.data)
+      error.fromAgent = true
+      pending.reject(error)
     } else {
       pending.resolve(message.result ?? {})
     }
@@ -500,6 +576,10 @@ export class AcpClient {
       this.commandWaiters.get(sessionId)?.(commands)
       this.options.onCommands?.(sessionId, commands)
       this.sessions.get(sessionId)?.onCommands?.(commands)
+    } else if (update.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
+      const session = this.sessions.get(sessionId)
+      // A resumed session may have reported no modes; its current one still counts.
+      if (session) session.modes = { availableModes: session.modes?.availableModes ?? [], currentModeId: update.currentModeId }
     } else if (update.sessionUpdate === "usage_update") {
       this.log(
         "debug",
@@ -639,6 +719,11 @@ export class AcpClient {
       }
       const succeed = (value: any) => {
         cleanup()
+        try {
+          options.onResult?.(value)
+        } catch (error) {
+          this.log("warn", `ACP request ${method} result handler failed: ${errorMessage(error)}`)
+        }
         resolveValue(value)
       }
       const fail = (error: Error) => {
@@ -732,6 +817,7 @@ export class AcpClient {
     const effort = readEffortConfig(configOptions)
 
     this.sessions.set(sessionId, {
+      modes: parseModes(result.modes),
       cwd,
       additionalDirectories: options.additionalDirectories,
       configOptions,
@@ -852,6 +938,7 @@ export class AcpClient {
       { timeout: resume ? timeout : Math.max(60_000, timeout) },
     )
     this.sessions.set(sessionId, {
+      modes: parseModes(result.modes),
       cwd: options.cwd,
       additionalDirectories: options.additionalDirectories,
       configOptions: result.configOptions ?? [],
@@ -941,8 +1028,28 @@ export class AcpClient {
     return result
   }
 
-  async setMode(sessionId: string, modeId: string) {
-    return this.request("session/set_mode", { sessionId, modeId })
+  async setMode(sessionId: string, modeId: string, owner?: object) {
+    const session = this.sessions.get(sessionId)
+    if (session && !this.matchesOwner(session, owner)) throw new AcpError("ACP session is owned by another client", -32003)
+    return await this.request(
+      "session/set_mode",
+      { sessionId, modeId },
+      {
+        // Recorded in wire order, so a `current_mode_update` the agent sends after its reply still wins.
+        onResult: () => {
+          // Another owner may have taken the session over while the request was out.
+          if (session && this.sessions.get(sessionId) === session) {
+            session.modes = { availableModes: session.modes?.availableModes ?? [], currentModeId: modeId }
+          }
+        },
+      },
+    )
+  }
+
+  /** The session's modes as the agent last reported them, or undefined when it has none. */
+  sessionModes(sessionId: string): AcpSessionModes | undefined {
+    const modes = this.sessions.get(sessionId)?.modes
+    return modes ? { ...modes, availableModes: [...modes.availableModes] } : undefined
   }
 
   /** Send a prompt turn and stream `session/update` notifications. */
@@ -967,9 +1074,12 @@ export class AcpClient {
     session.requestPermission = handlers.requestPermission
 
     let text = ""
+    let context: { used?: unknown; size?: unknown } | undefined
     const onUpdate = (update: SessionUpdate) => {
       if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text") {
         text += update.content.text ?? ""
+      } else if (update.sessionUpdate === "usage_update") {
+        context = { used: update.used, size: update.size }
       }
       handlers.onUpdate?.(update)
     }
@@ -991,15 +1101,14 @@ export class AcpClient {
     session.turn = turn
     try {
       const result = await request
-      // Usage stays in the debug log: no ACP number is right for both of the
-      // ways OpenCode reads a step's tokens (context size and spend).
       if (result?.usage || result?._meta?.usage) {
         this.log(
           "debug",
           `ACP turn usage for ${sessionId}: ${JSON.stringify(result.usage ?? null)} turn=${JSON.stringify(result._meta?.usage ?? null)}`,
         )
       }
-      return { stopReason: result?.stopReason ?? "end_turn", text }
+      const usage = turnUsage(context, result?.usage)
+      return { stopReason: result?.stopReason ?? "end_turn", text, ...(usage ? { usage } : {}) }
     } finally {
       if (session.turn === turn) session.turn = undefined
       const current = this.sessions.get(sessionId)

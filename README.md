@@ -300,6 +300,36 @@ per location, not per model, so all agents' commands are visible at once; runnin
 provider fails with a message naming the agent to switch to. Set `"commands": false` to turn this
 off.
 
+### Session modes
+
+For an agent that reports session modes (`session/new` → `modes`), the plugin adds `/<server>:mode`:
+
+```text
+/claude:mode plan            Switch this conversation to the agent's "plan" mode (id or name, any case)
+/claude:mode                 Pick a mode from a form
+```
+
+The switch applies to the live ACP session and to any session the conversation opens later, overriding the
+server's `mode` option. Mode changes the agent makes itself (`current_mode_update`) are followed. The command
+is handled by the plugin, so it replaces an agent command of the same name.
+
+## State RPC for GUI clients
+
+The plugin registers an `acp-provider` RPC (`POST /api/rpc/acp-provider/<method>`, or `Server.RpcAsync("acp-provider", ...)`
+from a GUI plugin, which needs the `server-write` capability) so a client can show and change a conversation's ACP
+status:
+
+| Method | Input | Returns |
+| --- | --- | --- |
+| `getState` | `{ sessionID }` | the state below |
+| `setMode` | `{ sessionID, mode }` (id or name) | the state after switching, as `/<server>:mode` does |
+
+The state is `{ sessionID, server, agent, connected, busy, modes, context }`: `server`/`agent` are null for a
+non-ACP model, `modes` is `{ currentModeId?, availableModes }` or null, and `context` is the agent's last
+`usage_update` occupancy `{ used, size? }` or null. A `stateChanged` event (`rpc.acp-provider.stateChanged` on the
+event stream) carries the same shape whenever a turn starts or ends, the context occupancy changes, or the mode
+changes. [opencode-acp-gui](https://github.com/spequer/opencode-acp-gui) uses it for a composer status pill.
+
 ## Agent processes
 
 One process per agent is shared by every OpenCode directory (Antigravity and any agent that takes
@@ -327,7 +357,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | `models` | `string[]` | Optional allowlist of model ids to expose. An agent without a model selector only exposes `default`. |
 | `model` | `string` | Default ACP model for the server. If the agent has no ACP model selector, omit this or use `default`. |
 | `effort` | `string` | Default ACP reasoning effort for sessions without a `#variant`, e.g. `low`, `medium`, or `high`. Per-model variants override this. |
-| `mode` | `string` | ACP session mode applied to pooled sessions, e.g. `accept-edits`, `auto`, or `plan`. |
+| `mode` | `string` | ACP session mode applied to pooled sessions, e.g. `accept-edits`, `auto`, or `plan`. `/<server>:mode` overrides it per conversation. |
 | `meta` | `object` | ACP `_meta` passed to `session/new`. |
 | `autoApprove` | `boolean` | Auto-approve `session/request_permission` requests. Defaults to `true`. When `false`, each request goes through OpenCode's permission prompt (action `acp_tool`) and requests without an OpenCode session are denied. A question encoded as a permission request is never auto-approved and is declined instead. |
 | `skills` | `boolean` | Expose OpenCode's skills through this agent's native skill discovery. Defaults to `true`. See [Skills](#skills). |
@@ -352,6 +382,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | `promptTimeoutMs` | How long one ACP turn may run, and how long a session stays busy waiting for a command the agent left running in the background. Defaults to `1800000` (30 minutes); `0` disables the cap. |
 | `toolCallDisplay` | `inline` (default) shows finished ACP tool calls as transcript lines on the fallback chat-completions route when OpenCode cannot render native tool cards; `off` hides them. |
 | `mcp` | Expose OpenCode tools to ACP agents through the MCP bridge. Defaults to `true`. |
+| `reportUsage` | Report each turn's context usage to OpenCode. Defaults to `false`. When the agent sends `usage_update`, its last context occupancy is reported as prompt tokens with zero completion tokens so OpenCode's context meter matches ACP occupancy without turn-wide output or cache totals inflating it; otherwise the `session/prompt` result's counts are used. ACP models have no prices, so no cost is shown. |
 | `commands` | Register the agents' own slash commands as namespaced OpenCode commands. Defaults to `true`. See [Commands](#commands). |
 | `skills` | Mirror OpenCode's skills into the agents' native skill discovery. Defaults to `true`; `false` disables it, and an array such as `["opencode"]` is an allowlist. |
 | `mcpTransport` | `stdio` (default) or `http`. Use `http` only for an agent that accepts injected HTTP MCP servers. |
@@ -378,5 +409,5 @@ handles its own credentials and tool loading (such as Antigravity's native lazy 
   120s.
 - ACP models advertise an unknown context window, so OpenCode never auto-compacts them; each agent
   compacts its own reused session. A manual `/compact` never runs OpenCode's summary turn.
-- No token usage is reported and models register with an empty cost list, so OpenCode shows no
-  pricing or spend for them.
+- Token usage is reported only with `reportUsage`, and models register with an empty cost list, so OpenCode
+  shows no pricing or spend for them.
