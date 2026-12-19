@@ -1800,15 +1800,15 @@ test("a stored mode read during a cancelled turn is applied on the next turn", a
   await first.instance.setSessionMode("fake", "chat", "plan")
   await first.instance.stop()
 
-  // The read when the session opens fails; the retry succeeds, but slowly.
+  // The reads at session opening and in the first turn fail; the next one succeeds, but slowly.
   let modeReads = 0
   const flaky: AcpSessionStore = {
     ...sessionStore,
     async get(key) {
       if (key.startsWith(MODE_KEY_PREFIX)) {
         modeReads += 1
-        if (modeReads === 1) throw new Error("store unavailable")
-        if (modeReads === 2) await wait(200)
+        if (modeReads <= 2) throw new Error("store unavailable")
+        if (modeReads === 3) await wait(200)
       }
       return sessionStore.get(key)
     },
