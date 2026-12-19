@@ -1808,7 +1808,8 @@ test("a stored mode read by a failed switch is still applied to the open session
   const flaky: AcpSessionStore = {
     ...sessionStore,
     async get(key) {
-      if (key.startsWith(MODE_KEY_PREFIX) && ++modeReads === 1) throw new Error("store unavailable")
+      // Unreadable at session opening and in the first turn's retry.
+      if (key.startsWith(MODE_KEY_PREFIX) && ++modeReads <= 2) throw new Error("store unavailable")
       return sessionStore.get(key)
     },
   }
