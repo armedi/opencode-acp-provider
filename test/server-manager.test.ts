@@ -1865,6 +1865,49 @@ test("a stored mode read by a failed switch is still applied to the open session
   }
 })
 
+test("a stored mode read elsewhere while the session is set up is still applied before the prompt", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const base = { defaultCwd: dir, mode: "acceptEdits", agentArgs: ["--modes", "--sessions-file", sessionsFile] }
+  const first = manager({ ...base, sessions: sessionStore })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  // The read at setup fails, and storing the session waits until a picker has read the choice meanwhile.
+  let modeReads = 0
+  let releaseStore = () => {}
+  let storing = false
+  const gated: AcpSessionStore = {
+    ...sessionStore,
+    async get(key) {
+      if (key.startsWith(MODE_KEY_PREFIX) && ++modeReads === 1) throw new Error("store unavailable")
+      return sessionStore.get(key)
+    },
+    async set(key, value) {
+      if (!key.startsWith(MODE_KEY_PREFIX) && !storing) {
+        storing = true
+        await new Promise<void>((resolve) => (releaseStore = resolve))
+      }
+      return sessionStore.set(key, value)
+    },
+  }
+  const second = manager({ ...base, sessions: gated })
+  try {
+    await second.instance.initialize()
+    const turn = second.instance.run({ server: "fake", prompt: { fresh: "fresh", reused: "resumed" }, key: "chat", sessionKey: "chat" })
+    expect(await until(() => storing)).toBe(true)
+    expect((await second.instance.loadSessionModes("fake", "chat"))?.currentModeId).toBe("plan")
+    releaseStore()
+    await turn
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
 test("records a mode catalog that first appears on a replacement session", async () => {
   const dir = await cwd()
   let scope: string | undefined
