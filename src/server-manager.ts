@@ -709,8 +709,8 @@ export class AcpServerManager {
     }
     const oldSession = pooled.sessionId
     pooled.sessionId = session.sessionId
-    // The replacement applied the conversation's current choice itself.
-    pooled.storedModePending = false
+    // The replacement applied the conversation's current choice itself, unless the store is still unreadable.
+    pooled.storedModePending = Boolean(this.sessions) && !this.modeOverridesLoaded.has(modeKey(pooled.server, pooled.key))
     pooled.history = "fresh"
     pooled.selection = selection
     pooled.mcpScope = catalog?.scope
