@@ -189,7 +189,10 @@ interface PooledSession {
   sessionKey: string
   sessionId: string
   client: AcpClient
-  /** A stored mode choice read after the session opened, still to be applied before a prompt. */
+  /**
+   * The conversation's stored mode choice could not be read when the session opened, so it is still to be
+   * read and applied before a prompt; cleared once applied or superseded by a switch or a new session.
+   */
   storedModePending?: boolean
   /** Undefined after a refused/uncertain config write; never assume it applied. */
   selection?: AcpSelection
@@ -714,6 +717,8 @@ export class AcpServerManager {
     }
     const oldSession = pooled.sessionId
     pooled.sessionId = session.sessionId
+    // The replacement applied the conversation's current choice itself.
+    pooled.storedModePending = false
     pooled.history = "fresh"
     pooled.selection = selection
     pooled.mcpScope = catalog?.scope
@@ -1191,6 +1196,7 @@ export class AcpServerManager {
             backgroundTools: new Map(),
             backgroundProcesses: new Map(),
             pendingContinuations: new Map(),
+            storedModePending: Boolean(this.sessions) && !this.modeOverridesLoaded.has(k),
           }
           this.pools.set(poolKey, created)
           if (this.negotiating.get(poolKey) === negotiating) this.negotiating.delete(poolKey)
@@ -1236,16 +1242,15 @@ export class AcpServerManager {
           if (input.signal?.aborted) return
           selecting = true
           await this.select(state, pooled, { model, effort }, poolKey, catalog)
-          // A stored choice that could not be read when the session opened is retried before each prompt.
-          // Once read it stays pending on the session until applied, so a turn cancelled in between does
-          // not lose it.
-          if (this.sessions && !this.modeOverridesLoaded.has(k) && !input.signal?.aborted) {
-            await this.loadModeOverride(k)
-            if (this.modeOverridesLoaded.has(k) && this.modeOverrides.has(k)) pooled.storedModePending = true
-          }
-          if (!pooled.storedModePending) return
+          if (!pooled.storedModePending || input.signal?.aborted) return
+          await this.loadModeOverride(k)
           this.assertLive()
-          if (pooled.broken || input.signal?.aborted) return
+          // Still unreadable: try again on the next turn.
+          if (pooled.broken || input.signal?.aborted || !this.modeOverridesLoaded.has(k)) return
+          if (!this.modeOverrides.has(k)) {
+            pooled.storedModePending = false
+            return
+          }
           try {
             await this.applySessionMode(pooled.server, pooled.key, pooled.client, pooled.sessionId)
             pooled.storedModePending = false
@@ -1504,6 +1509,8 @@ export class AcpServerManager {
       )
       await Promise.all(outdated.map((pooled) => pooled.client.setMode(pooled.sessionId, modeId, this)))
       this.assertLive()
+      // An explicit switch supersedes a stored choice still waiting to be applied.
+      for (const pooled of this.pooledFor(server, key)) pooled.storedModePending = false
       await this.setModeOverride(k, modeId)
       // Once, after every open session and the stored choice agree.
       this.onSessionState?.(server, key)
