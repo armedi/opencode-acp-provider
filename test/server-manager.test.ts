@@ -1750,6 +1750,72 @@ test("reports a current mode the agent names without a catalog, with nothing to 
   }
 })
 
+test("retries a stored mode choice that could not be read when the session opened", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const base = { defaultCwd: dir, mode: "acceptEdits", agentArgs: ["--modes", "--sessions-file", sessionsFile] }
+  const first = manager({ ...base, sessions: sessionStore })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  // The first read of the stored mode fails, as a store that is briefly unavailable would.
+  let failed = false
+  const flaky: AcpSessionStore = {
+    ...sessionStore,
+    async get(key) {
+      if (key.startsWith("\u0001mode") && !failed) {
+        failed = true
+        throw new Error("store unavailable")
+      }
+      return sessionStore.get(key)
+    },
+  }
+  const second = manager({ ...base, sessions: flaky })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(failed).toBe(true)
+    await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(second.instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("records a mode catalog that first appears on a replacement session", async () => {
+  const dir = await cwd()
+  let scope: string | undefined
+  const { instance } = manager({
+    defaultCwd: dir,
+    // sess-1 is discovery and sess-2 the first session; only the replacement, sess-3, reports modes.
+    agentArgs: ["--modes-from", "3"],
+    mcp: {
+      async prepare() {
+        return {
+          scope,
+          async open() {
+            return { servers: [], release() {} }
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    expect(instance.get("fake")?.modes).toBeUndefined()
+    scope = "review"
+    await instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat" })
+    expect(instance.get("fake")?.modes?.availableModes.map((mode) => mode.id)).toContain("plan")
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("a stopped manager refuses mode switches", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })

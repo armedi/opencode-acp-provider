@@ -187,7 +187,9 @@ function handle(message) {
           result: {
             sessionId,
             configOptions: process.argv.includes("--no-model-selector") ? [] : optionsFor(sessionId),
-            ...(process.argv.includes("--modes")
+            // `--modes-from N` reports modes only from session N on, as an agent whose catalog appears late.
+            ...(process.argv.includes("--modes") ||
+              (argument("--modes-from") && Number(String(sessionId).split("-")[1]) >= Number(argument("--modes-from")))
               ? {
                   modes: {
                     currentModeId: "default",
