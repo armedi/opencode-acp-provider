@@ -330,6 +330,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | `mode` | `string` | ACP session mode applied to pooled sessions, e.g. `accept-edits`, `auto`, or `plan`. |
 | `meta` | `object` | ACP `_meta` passed to `session/new`. |
 | `autoApprove` | `boolean` | Auto-approve `session/request_permission` requests. Defaults to `true`. When `false`, each request goes through OpenCode's permission prompt (action `acp_tool`) and requests without an OpenCode session are denied. A question encoded as a permission request is never auto-approved and is declined instead. |
+| `promptTimeoutMs` | `number` | How long one ACP turn of this agent may run, overriding the plugin-level `promptTimeoutMs`, e.g. a longer cap for an agent that runs long jobs. |
 | `skills` | `boolean` | Expose OpenCode's skills through this agent's native skill discovery. Defaults to `true`. See [Skills](#skills). |
 | `disabled` | `boolean` | Skip the server without deleting its configuration. |
 
