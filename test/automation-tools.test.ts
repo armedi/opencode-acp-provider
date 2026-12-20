@@ -152,3 +152,40 @@ test("passes the turn's signal to the host, so a cancel after dispatch reaches t
   controller.abort()
   await expect(pending).rejects.toThrow("aborted by host")
 })
+
+test("cancelling while approval is pending settles the call at once and reaches no host call", async () => {
+  const created: unknown[] = []
+  const ctx = {
+    permission: { assert: () => new Promise(() => {}) },
+    experimental: {
+      automation: {
+        create: async (input: unknown) => created.push(input),
+        list: async () => [],
+        delete: async () => {},
+      },
+    },
+  }
+  const controller = new AbortController()
+  const pending = tool(automationTools(ctx as never, "ses_caller"), "automation_create")
+    .call({ delay: "1 minute", prompt: "Check" }, controller.signal)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  controller.abort()
+  await expect(pending).rejects.toThrow()
+  expect(created).toEqual([])
+})
+
+test("a cancel after approval and the call raises no stray rejection", async () => {
+  const stray: unknown[] = []
+  const onRejection = (reason: unknown) => stray.push(reason)
+  process.on("unhandledRejection", onRejection)
+  try {
+    const { ctx } = fakeContext()
+    const controller = new AbortController()
+    await tool(automationTools(ctx, "ses_caller"), "automation_create").call({ delay: "1 minute", prompt: "Check" }, controller.signal)
+    controller.abort()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(stray).toEqual([])
+  } finally {
+    process.off("unhandledRejection", onRejection)
+  }
+})

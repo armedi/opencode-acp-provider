@@ -39,6 +39,24 @@ export function parseDelay(value: string): number {
   return ms
 }
 
+/** Wait for `work`, or reject as soon as `signal` aborts, for work the caller cannot cancel itself. */
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let stop: (() => void) | undefined
+  const aborted = new Promise<never>((_resolve, reject) => {
+    const abort = () => reject(signal.reason ?? new Error("aborted"))
+    if (signal.aborted) return abort()
+    signal.addEventListener("abort", abort, { once: true })
+    stop = () => signal.removeEventListener("abort", abort)
+  })
+  try {
+    return await Promise.race([work, aborted])
+  } finally {
+    stop?.()
+    // Abandoned work may still fail later; that outcome no longer matters.
+    work.catch(() => {})
+  }
+}
+
 const nonEmpty = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined)
 const unwrap = (value: any) => (value && typeof value === "object" && "data" in value ? value.data : value)
 
@@ -93,7 +111,9 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
     // A cancelled call must not raise an approval prompt.
     signal.throwIfAborted()
     try {
-      await ctx.permission.assert({ sessionID: sessionKey, action, resources: ["*"], metadata: { tool: action } } as never)
+      const asserted = ctx.permission.assert({ sessionID: sessionKey, action, resources: ["*"], metadata: { tool: action } } as never)
+      // The plugin API cannot cancel an assertion, so a pending approval prompt stays up; the call still settles now.
+      await untilAborted(Promise.resolve(asserted), signal)
     } catch (error) {
       if (signal.aborted) throw error
       const detail = errorMessage(error)
