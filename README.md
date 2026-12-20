@@ -227,11 +227,11 @@ token per ACP session. Every tool is a 1:1 wrapper:
 | `session_interrupt` | `session.interrupt` |
 | `worktree_create` | `worktree.create` for the calling session's project (returns the actual directory) |
 | `worktree_remove` | `worktree.remove` |
-| `automation_create` | `experimental.automation.create` with a prompt action back to the calling session (`delay`, `at`, `every` or `cron`; `delay` becomes an absolute `at`). Lets an agent end its turn while long work runs, instead of waiting until `promptTimeoutMs` cuts the turn off. Shell actions are not offered, since they would run outside the agent's approval flow |
-| `automation_list` | `experimental.automation.list` for automations the calling session created |
-| `automation_delete` | `experimental.automation.delete`, only for automations the calling session created |
+| `automation_create` | `experimental.automation.create` with a prompt action back to the calling session (`delay`, `at`, `every` or `cron`; `delay` is sent as the host's relative `in N seconds`). Lets an agent end its turn while long work runs, instead of waiting until `promptTimeoutMs` cuts the turn off. A check-in is delivered as a new message, so it cannot interrupt a turn that is still waiting. Shell actions are not offered, since they would run outside the agent's approval flow. Creating is not idempotent: after an interrupted call, list before retrying |
+| `automation_list` | `experimental.automation.list` for automations the calling session created, as the host scopes it (the session's current directory) |
+| `automation_delete` | `experimental.automation.delete`, only for automations `automation_list` returns for the calling session |
 
-The wrapped builtins (`subagent`, `question`, `todowrite`) assert their own permissions. The
+The wrapped builtins (`subagent`, `question`, `todowrite`) assert their own permissions. The `automation_*` tools assert the permission of OpenCode's native tool of the same name (resource `*`), so a rule that denies `automation_create` covers ACP agents too. The
 `session_*` tools are normally client-only, so they assert a `session` permission on the target id:
 reads default to the calling session, while reading another session, `session_wait`, `session_prompt`,
 and `session_interrupt` need permission for that id, and `session_list` and `session_create` assert
@@ -333,7 +333,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | `mode` | `string` | ACP session mode applied to pooled sessions, e.g. `accept-edits`, `auto`, or `plan`. |
 | `meta` | `object` | ACP `_meta` passed to `session/new`. |
 | `autoApprove` | `boolean` | Auto-approve `session/request_permission` requests. Defaults to `true`. When `false`, each request goes through OpenCode's permission prompt (action `acp_tool`) and requests without an OpenCode session are denied. A question encoded as a permission request is never auto-approved and is declined instead. |
-| `promptTimeoutMs` | `number` | How long one ACP turn of this agent may run, overriding the plugin-level `promptTimeoutMs`, e.g. a longer cap for an agent that runs long jobs. It covers prompt turns and unsolicited continuation turns; how long a session stays busy for a background command still follows the plugin-level value. |
+| `promptTimeoutMs` | `number` | How long one ACP turn of this agent may run, overriding the plugin-level `promptTimeoutMs`, e.g. a longer cap for an agent that runs long jobs. It also bounds how long the plugin streams an unsolicited continuation (reaching it stops the stream; the agent is not cancelled). How long a session stays busy for a background command follows the plugin-level value. |
 | `skills` | `boolean` | Expose OpenCode's skills through this agent's native skill discovery. Defaults to `true`. See [Skills](#skills). |
 | `disabled` | `boolean` | Skip the server without deleting its configuration. |
 
@@ -353,7 +353,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | `outputLimit` | Output limit advertised for ACP models. Defaults to `32000`. |
 | `initTimeoutMs` | How long one agent may take to initialize. Defaults to `20000`; a failed server is retried in the background under the same bound. |
 | `requestTimeoutMs` | Timeout for the ACP handshake and control calls such as `session/new`. Defaults to `15000`; raise it for agents that start slowly. |
-| `promptTimeoutMs` | How long one ACP turn may run, and how long a session stays busy waiting for a command the agent left running in the background. Defaults to `1800000` (30 minutes); `0` disables the cap. |
+| `promptTimeoutMs` | How long one ACP turn may run, and how long a session stays busy waiting for a command the agent left running in the background. Defaults to `1800000` (30 minutes); `0` disables the cap. Values above `2147483647` (about 24.8 days, the timer limit) are clamped. A plugin reload lets streaming turns finish for the longest cap any enabled server has, with uncapped turns counted at 30 minutes. |
 | `toolCallDisplay` | `inline` (default) shows finished ACP tool calls as transcript lines on the fallback chat-completions route when OpenCode cannot render native tool cards; `off` hides them. |
 | `mcp` | Expose OpenCode tools to ACP agents through the MCP bridge. Defaults to `true`. |
 | `commands` | Register the agents' own slash commands as namespaced OpenCode commands. Defaults to `true`. See [Commands](#commands). |

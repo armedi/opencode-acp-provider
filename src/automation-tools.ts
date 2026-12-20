@@ -15,12 +15,16 @@ type AutomationApi = {
   delete: (input: any, options?: RequestOptions) => Promise<any>
 }
 
+/** Same names as OpenCode's native automation tools, so the same permission rules (`automation_create`, ...) apply. */
 export const AUTOMATION_TOOLS = ["automation_create", "automation_list", "automation_delete"] as const
+type AutomationToolName = (typeof AUTOMATION_TOOLS)[number]
 
 export const AUTOMATION_INSTRUCTION =
-  "Never wait inside a turn for long work: first schedule a check-in with `automation_create` ({ delay, prompt }); once it succeeds, start the work in the background and end the turn. If scheduling fails, automations are off here, so keep the work short or tell the user. A turn that waits is cut off at the prompt timeout."
+  "Never wait inside a turn for long work: schedule a check-in with `automation_create` ({ delay, prompt }) first; once it succeeds, start work that runs on its own and end the turn at once. A check-in cannot interrupt a turn that is still waiting, and a waiting turn is cut off at the prompt timeout. If the work fails to start, delete the check-in. If scheduling fails, fix the arguments the error names; fall back to short work only when it says automations are off or unavailable."
 
 const MIN_DELAY_MS = 10_000
+/** A one-off check-in further out than this is almost certainly a typo. */
+const MAX_DELAY_MS = 366 * 86_400_000
 
 /** Parse "90 seconds", "10 minutes", "2h", "1.5 hours" and similar into milliseconds. */
 export function parseDelay(value: string): number {
@@ -29,7 +33,8 @@ export function parseDelay(value: string): number {
   const unit = match[2]!.toLowerCase()[0]
   const scale = unit === "s" ? 1_000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000
   const ms = Math.round(Number(match[1]) * scale)
-  if (ms < MIN_DELAY_MS) throw new Error("delay must be at least 10 seconds")
+  if (ms < MIN_DELAY_MS) throw new Error(`Invalid delay "${value}": it must be at least 10 seconds`)
+  if (!(ms <= MAX_DELAY_MS)) throw new Error(`Invalid delay "${value}": it must be at most 366 days; use cron for later dates`)
   return ms
 }
 
@@ -44,8 +49,11 @@ const objectSchema = (properties: Record<string, unknown>, required: string[] = 
 })
 const stringSchema = (description: string) => ({ type: "string", description })
 
-/** Build a trigger from exactly one of delay, at, every or cron. `delay` becomes an absolute `at`, which every host accepts. */
-export function triggerOf(args: Record<string, unknown>, now = Date.now()) {
+/**
+ * Build a trigger from exactly one of delay, at, every or cron. `delay` is sent as the host's relative form
+ * ("in 600 seconds"), so the host starts the clock when it validates the request rather than when the agent called.
+ */
+export function triggerOf(args: Record<string, unknown>) {
   const kinds = (["delay", "at", "every", "cron"] as const).filter((key) => nonEmpty(args[key]))
   if (kinds.length !== 1) throw new Error("automation_create needs exactly one of delay, at, every, or cron")
   const kind = kinds[0]!
@@ -53,7 +61,7 @@ export function triggerOf(args: Record<string, unknown>, now = Date.now()) {
   const tz = nonEmpty(args.tz)
   const trigger: Record<string, string> =
     kind === "delay"
-      ? { type: "at", at: new Date(now + parseDelay(value)).toISOString() }
+      ? { type: "at", at: `in ${Math.round(parseDelay(value) / 1_000)} seconds` }
       : kind === "at"
         ? { type: "at", at: value }
         : kind === "every"
@@ -78,7 +86,18 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
     return []
   }
   const api = automation as AutomationApi
-  const ownIds = async (signal?: AbortSignal) => {
+
+  // The plugin API skips the permission check OpenCode runs for its native tools of the same name.
+  const assertAllowed = async (action: AutomationToolName, signal: AbortSignal) => {
+    try {
+      await ctx.permission.assert({ sessionID: sessionKey, action, resources: ["*"], metadata: { tool: action } } as never)
+    } catch (error) {
+      if (signal.aborted) throw error
+      throw new Error(`Permission denied: ${action}`)
+    }
+    signal.throwIfAborted()
+  }
+  const ownIds = async (signal: AbortSignal) => {
     const listed = unwrap(await api.list({ sessionID: sessionKey }, { signal }))
     return new Set((Array.isArray(listed) ? listed : []).map((item: any) => item?.id).filter(Boolean))
   }
@@ -88,21 +107,23 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
       name: "automation_create",
       description: [
         "Schedule a prompt back into this session instead of waiting inside a turn.",
-        'Typical use: call automation_create({ delay: "10 minutes", prompt: "Check job.log and continue the task" }) first; once it succeeds, start the long job in the background (for example `nohup cmd > job.log 2>&1 &`) and end your turn.',
-        "It fails where automations are turned off.",
-        "When the trigger fires, the prompt arrives in this session as a new message and you continue from there.",
+        'Typical use: call automation_create({ delay: "10 minutes", prompt: "Check job.log and continue the task" }) first; once it succeeds, start the long job so it runs on its own (POSIX: `nohup cmd > job.log 2>&1 &`; PowerShell: `Start-Process`), then end your turn at once.',
+        "The prompt arrives as a new message in this session; it cannot interrupt a turn that is still running, so do not keep waiting.",
+        "If the job fails to start, delete the check-in. If this call fails, fix what the error names; automations may also be turned off here.",
+        "If the call is interrupted or its reply is lost, run automation_list before retrying, since the first request may have been saved.",
         "Pass exactly one of delay, at, every, or cron. Delete a repeating one with automation_delete, or set expires.",
+        "This session's automations stay with the directory they were created in.",
       ].join(" "),
       inputSchema: objectSchema(
         {
           prompt: stringSchema("Message sent to this session when the trigger fires."),
-          delay: stringSchema('Fire once after this long, e.g. "90 seconds", "10 minutes", "2 hours". At least 10 seconds.'),
-          at: stringSchema("Fire once at this time: ISO 8601 with an offset, e.g. 2026-12-20T18:30:00+08:00."),
-          every: stringSchema('Repeat at this interval, e.g. "15 minutes".'),
-          cron: stringSchema("Repeat on a 5-field cron expression."),
-          tz: stringSchema("IANA time zone for at without an offset, or for cron, e.g. Asia/Taipei."),
+          delay: stringSchema('Fire once after this long, e.g. "90 seconds", "10 minutes", "2 hours". 10 seconds to 366 days.'),
+          at: stringSchema("Fire once at this time: ISO 8601 with an offset (e.g. 2026-12-20T18:30:00+08:00), or a wall-clock time read in tz (else the host's local time zone)."),
+          every: stringSchema('Repeat at this interval, at least 1 minute, e.g. "15 minutes".'),
+          cron: stringSchema("Repeat on a 5-field cron expression, at most once a minute, read in tz (else the host's local time zone)."),
+          tz: stringSchema("IANA time zone for an at without an offset, or for cron, e.g. Asia/Taipei."),
           name: stringSchema("Short label shown in automation lists."),
-          expires: stringSchema("Stop a repeating automation after this time (ISO 8601)."),
+          expires: stringSchema("Stop a repeating automation after this time (ISO 8601 with an offset)."),
         },
         ["prompt"],
       ),
@@ -110,17 +131,13 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
         const prompt = nonEmpty(args?.prompt)
         if (!prompt) throw new Error("automation_create requires a prompt")
         const trigger = triggerOf(args ?? {})
-        const caller = (await ctx.session.get({ sessionID: sessionKey as never }).catch(() => undefined)) as any
-        const directory = caller?.location?.directory ?? caller?.directory
+        await assertAllowed("automation_create", signal)
         const expires = nonEmpty(args?.expires)
-        // An interrupted turn must not leave a schedule behind.
-        signal.throwIfAborted()
         const created = await api.create({
           name: nonEmpty(args?.name) ?? `wake: ${prompt.slice(0, 48)}`,
           trigger,
           action: { type: "prompt", prompt, to: { session: sessionKey } },
           sessionID: sessionKey,
-          ...(directory ? { directory } : {}),
           ...(expires ? { expires } : {}),
         }, { signal })
         return unwrap(created)
@@ -128,9 +145,12 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
     },
     {
       name: "automation_list",
-      description: "List the automations this session created. Mirrors experimental.automation.list.",
+      description: "List the automations this session created in its current directory. Mirrors experimental.automation.list.",
       inputSchema: objectSchema({}),
-      call: async (_args, signal) => unwrap(await api.list({ sessionID: sessionKey }, { signal })),
+      call: async (_args, signal) => {
+        await assertAllowed("automation_list", signal)
+        return unwrap(await api.list({ sessionID: sessionKey }, { signal }))
+      },
     },
     {
       name: "automation_delete",
@@ -139,8 +159,9 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
       call: async (args, signal) => {
         const automationID = nonEmpty(args?.automationID)
         if (!automationID) throw new Error("automation_delete requires an automationID")
+        await assertAllowed("automation_delete", signal)
         if (!(await ownIds(signal)).has(automationID)) {
-          throw new Error(`Automation ${automationID} was not created by this session`)
+          throw new Error(`Automation ${automationID} was not created by this session in its current directory`)
         }
         signal.throwIfAborted()
         await api.delete({ automationID }, { signal })
