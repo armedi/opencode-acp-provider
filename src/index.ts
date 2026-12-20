@@ -507,7 +507,7 @@ export default Plugin.define({
         debugEnabled,
         log,
         // A turn can run for as long as an ACP prompt is allowed to.
-        drainTimeoutMs: options.promptTimeoutMs,
+        drainTimeoutMs: longestTurnCap(options.promptTimeoutMs, servers),
       })
     } catch (error) {
       await manager.stop().catch(() => {})
@@ -758,3 +758,14 @@ export default Plugin.define({
     }
   },
 })
+
+/**
+ * How long a plugin reload lets streaming turns finish: the longest positive turn cap of the plugin and its servers,
+ * so a server with a longer override is not cut off first. `0` means no turn cap, not an instant drain, so it is
+ * skipped; with no positive cap the shim's default applies.
+ */
+export function longestTurnCap(pluginCap: number | undefined, servers: ReadonlyArray<{ promptTimeoutMs?: number }>) {
+  const caps = [pluginCap, ...servers.map((server) => server.promptTimeoutMs)]
+    .filter((cap): cap is number => typeof cap === "number" && Number.isFinite(cap) && cap > 0)
+  return caps.length ? Math.max(...caps) : undefined
+}

@@ -105,3 +105,28 @@ test("an interrupted turn creates or deletes nothing", async () => {
   expect(created).toEqual([])
   expect(deleted).toEqual([])
 })
+
+test("passes the turn's signal to the host, so a cancel after dispatch reaches the pending call", async () => {
+  let seen: AbortSignal | undefined
+  const ctx = {
+    session: { get: async () => ({ id: "ses_caller" }) },
+    experimental: {
+      automation: {
+        create: (_input: unknown, options?: { signal?: AbortSignal }) =>
+          new Promise((_resolve, reject) => {
+            seen = options?.signal
+            seen?.addEventListener("abort", () => reject(new Error("aborted by host")), { once: true })
+          }),
+        list: async () => [],
+        delete: async () => {},
+      },
+    },
+  }
+  const controller = new AbortController()
+  const pending = tool(automationTools(ctx as never, "ses_caller"), "automation_create")
+    .call({ delay: "1 minute", prompt: "Check" }, controller.signal)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  expect(seen).toBe(controller.signal)
+  controller.abort()
+  await expect(pending).rejects.toThrow("aborted by host")
+})

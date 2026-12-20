@@ -8,16 +8,17 @@ export interface AutomationTool {
   call: (args: any, signal: AbortSignal) => Promise<unknown>
 }
 
+type RequestOptions = { signal?: AbortSignal }
 type AutomationApi = {
-  create: (input: any) => Promise<any>
-  list: (input?: any) => Promise<any>
-  delete: (input: any) => Promise<any>
+  create: (input: any, options?: RequestOptions) => Promise<any>
+  list: (input?: any, options?: RequestOptions) => Promise<any>
+  delete: (input: any, options?: RequestOptions) => Promise<any>
 }
 
 export const AUTOMATION_TOOLS = ["automation_create", "automation_list", "automation_delete"] as const
 
 export const AUTOMATION_INSTRUCTION =
-  "Never wait inside a turn for long work: start it in the background, schedule a check-in with `automation_create` ({ delay, prompt }), and end the turn. A turn that waits is cut off when it reaches the prompt timeout."
+  "Never wait inside a turn for long work: first schedule a check-in with `automation_create` ({ delay, prompt }); once it succeeds, start the work in the background and end the turn. If scheduling fails, automations are off here, so keep the work short or tell the user. A turn that waits is cut off at the prompt timeout."
 
 const MIN_DELAY_MS = 10_000
 
@@ -77,8 +78,8 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
     return []
   }
   const api = automation as AutomationApi
-  const ownIds = async () => {
-    const listed = unwrap(await api.list({ sessionID: sessionKey }))
+  const ownIds = async (signal?: AbortSignal) => {
+    const listed = unwrap(await api.list({ sessionID: sessionKey }, { signal }))
     return new Set((Array.isArray(listed) ? listed : []).map((item: any) => item?.id).filter(Boolean))
   }
 
@@ -87,7 +88,8 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
       name: "automation_create",
       description: [
         "Schedule a prompt back into this session instead of waiting inside a turn.",
-        'Typical use: start a long job in the background (for example `nohup cmd > job.log 2>&1 &`), call automation_create({ delay: "10 minutes", prompt: "Check job.log and continue the task" }), then end your turn.',
+        'Typical use: call automation_create({ delay: "10 minutes", prompt: "Check job.log and continue the task" }) first; once it succeeds, start the long job in the background (for example `nohup cmd > job.log 2>&1 &`) and end your turn.',
+        "It fails where automations are turned off.",
         "When the trigger fires, the prompt arrives in this session as a new message and you continue from there.",
         "Pass exactly one of delay, at, every, or cron. Delete a repeating one with automation_delete, or set expires.",
       ].join(" "),
@@ -120,7 +122,7 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
           sessionID: sessionKey,
           ...(directory ? { directory } : {}),
           ...(expires ? { expires } : {}),
-        })
+        }, { signal })
         return unwrap(created)
       },
     },
@@ -128,7 +130,7 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
       name: "automation_list",
       description: "List the automations this session created. Mirrors experimental.automation.list.",
       inputSchema: objectSchema({}),
-      call: async () => unwrap(await api.list({ sessionID: sessionKey })),
+      call: async (_args, signal) => unwrap(await api.list({ sessionID: sessionKey }, { signal })),
     },
     {
       name: "automation_delete",
@@ -137,11 +139,11 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
       call: async (args, signal) => {
         const automationID = nonEmpty(args?.automationID)
         if (!automationID) throw new Error("automation_delete requires an automationID")
-        if (!(await ownIds()).has(automationID)) {
+        if (!(await ownIds(signal)).has(automationID)) {
           throw new Error(`Automation ${automationID} was not created by this session`)
         }
         signal.throwIfAborted()
-        await api.delete({ automationID })
+        await api.delete({ automationID }, { signal })
         return { automationID, deleted: true }
       },
     },
