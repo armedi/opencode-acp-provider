@@ -227,7 +227,7 @@ token per ACP session. Every tool is a 1:1 wrapper:
 | `session_interrupt` | `session.interrupt` |
 | `worktree_create` | `worktree.create` for the calling session's project (returns the actual directory) |
 | `worktree_remove` | `worktree.remove` |
-| `automation_create` | `experimental.automation.create` with a prompt action back to the calling session (`delay`, `at`, `every` or `cron`; `delay` is sent as the host's relative `in N seconds`). Lets an agent end its turn while long work runs, instead of waiting until `promptTimeoutMs` cuts the turn off. A check-in is delivered as a new message, so it cannot interrupt a turn that is still waiting. Shell actions are not offered, since they would run outside the agent's approval flow. Creating is not idempotent: after an interrupted call, list before retrying |
+| `automation_create` | `experimental.automation.create` with a prompt action back to the calling session (`delay`, `at`, `every` or `cron`; `delay` is sent as the host's relative `in N millis`). Lets an agent end its turn while long work runs, instead of waiting until `promptTimeoutMs` cuts the turn off. A check-in is delivered as a new message, so it cannot interrupt a turn that is still waiting. Shell actions are not offered, since they would run outside the agent's approval flow. Creating is not idempotent: after an interrupted call, list before retrying |
 | `automation_list` | `experimental.automation.list` for automations the calling session created. The host hides one whose directory has automations turned off, and refuses the list when the session's current directory has them off |
 | `automation_delete` | `experimental.automation.delete`, only for automations `automation_list` returns for the calling session |
 
