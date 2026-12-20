@@ -17,8 +17,8 @@ test("parseDelay rejects junk, delays under 10 seconds and absurdly long ones", 
 })
 
 test("sends a delay as the host's relative form, so the host starts the clock", () => {
-  expect(triggerOf({ delay: "10 minutes" })).toEqual({ type: "at", at: "in 600 seconds" })
-  expect(triggerOf({ delay: "1.5 hours", tz: "Asia/Taipei" })).toEqual({ type: "at", at: "in 5400 seconds" })
+  expect(triggerOf({ delay: "10 minutes" })).toEqual({ type: "at", at: "in 600000 millis" })
+  expect(triggerOf({ delay: "1.5 hours", tz: "Asia/Taipei" })).toEqual({ type: "at", at: "in 5400000 millis" })
   expect(triggerOf({ at: "2026-12-20T18:30", tz: "Asia/Taipei" })).toEqual({ type: "at", at: "2026-12-20T18:30", tz: "Asia/Taipei" })
   expect(triggerOf({ every: "15 minutes" })).toEqual({ type: "every", every: "15 minutes" })
   expect(triggerOf({ cron: "0 9 * * 1-5", tz: "Asia/Taipei" })).toEqual({ type: "cron", cron: "0 9 * * 1-5", tz: "Asia/Taipei" })
@@ -77,7 +77,7 @@ test("schedules a prompt back into the calling session after the permission chec
   expect(asked).toEqual(["ses_caller:automation_create"])
   expect(created).toEqual([{
     name: "wake: Check job.log",
-    trigger: { type: "at", at: "in 120 seconds" },
+    trigger: { type: "at", at: "in 120000 millis" },
     action: { type: "prompt", prompt: "Check job.log", to: { session: "ses_caller" } },
     sessionID: "ses_caller",
   }])
@@ -88,7 +88,7 @@ test("a denied permission reaches neither create nor delete", async () => {
   const { ctx, created, deleted } = fakeContext({ deny: ["automation_create", "automation_list", "automation_delete"] })
   const tools = automationTools(ctx, "ses_caller")
   await expect(tool(tools, "automation_create").call({ delay: "2 minutes", prompt: "Check" }, live()))
-    .rejects.toThrow("Permission denied: automation_create")
+    .rejects.toThrow("Permission denied: automation_create: denied")
   await expect(tool(tools, "automation_list").call({}, live())).rejects.toThrow("Permission denied: automation_list")
   await expect(tool(tools, "automation_delete").call({ automationID: "aut_mine" }, live()))
     .rejects.toThrow("Permission denied: automation_delete")
@@ -103,7 +103,7 @@ test("lists and deletes only the calling session's automations", async () => {
   await tool(tools, "automation_delete").call({ automationID: "aut_mine" }, live())
   expect(deleted).toEqual(["aut_mine"])
   await expect(tool(tools, "automation_delete").call({ automationID: "aut_other" }, live()))
-    .rejects.toThrow("was not created by this session")
+    .rejects.toThrow("is not among the automations this session can manage")
   expect(deleted).toEqual(["aut_mine"])
 })
 
@@ -115,8 +115,8 @@ test("accepts replies wrapped in data", async () => {
   expect(await tool(tools, "automation_list").call({}, live())).toEqual([{ id: "aut_mine" }])
 })
 
-test("an interrupted turn creates or deletes nothing", async () => {
-  const { ctx, created, deleted } = fakeContext()
+test("an interrupted turn creates or deletes nothing and raises no approval prompt", async () => {
+  const { ctx, created, deleted, asked } = fakeContext()
   const tools = automationTools(ctx, "ses_caller")
   const aborted = new AbortController()
   aborted.abort()
@@ -124,6 +124,7 @@ test("an interrupted turn creates or deletes nothing", async () => {
   await expect(tool(tools, "automation_delete").call({ automationID: "aut_mine" }, aborted.signal)).rejects.toThrow()
   expect(created).toEqual([])
   expect(deleted).toEqual([])
+  expect(asked).toEqual([])
 })
 
 test("passes the turn's signal to the host, so a cancel after dispatch reaches the pending call", async () => {

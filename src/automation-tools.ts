@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
+import { errorMessage } from "./util.ts"
 
 /** The MCP tool shape `mcp-server.ts` serves. */
 export interface AutomationTool {
@@ -34,7 +35,7 @@ export function parseDelay(value: string): number {
   const scale = unit === "s" ? 1_000 : unit === "m" ? 60_000 : unit === "h" ? 3_600_000 : 86_400_000
   const ms = Math.round(Number(match[1]) * scale)
   if (ms < MIN_DELAY_MS) throw new Error(`Invalid delay "${value}": it must be at least 10 seconds`)
-  if (!(ms <= MAX_DELAY_MS)) throw new Error(`Invalid delay "${value}": it must be at most 366 days; use cron for later dates`)
+  if (!(ms <= MAX_DELAY_MS)) throw new Error(`Invalid delay "${value}": it must be at most 366 days; use an absolute at for later dates`)
   return ms
 }
 
@@ -51,7 +52,7 @@ const stringSchema = (description: string) => ({ type: "string", description })
 
 /**
  * Build a trigger from exactly one of delay, at, every or cron. `delay` is sent as the host's relative form
- * ("in 600 seconds"), so the host starts the clock when it validates the request rather than when the agent called.
+ * ("in 600000 millis"), so the host starts the clock when it validates the request rather than when the agent called.
  */
 export function triggerOf(args: Record<string, unknown>) {
   const kinds = (["delay", "at", "every", "cron"] as const).filter((key) => nonEmpty(args[key]))
@@ -61,7 +62,7 @@ export function triggerOf(args: Record<string, unknown>) {
   const tz = nonEmpty(args.tz)
   const trigger: Record<string, string> =
     kind === "delay"
-      ? { type: "at", at: `in ${Math.round(parseDelay(value) / 1_000)} seconds` }
+      ? { type: "at", at: `in ${parseDelay(value)} millis` }
       : kind === "at"
         ? { type: "at", at: value }
         : kind === "every"
@@ -89,11 +90,14 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
 
   // The plugin API skips the permission check OpenCode runs for its native tools of the same name.
   const assertAllowed = async (action: AutomationToolName, signal: AbortSignal) => {
+    // A cancelled call must not raise an approval prompt.
+    signal.throwIfAborted()
     try {
       await ctx.permission.assert({ sessionID: sessionKey, action, resources: ["*"], metadata: { tool: action } } as never)
     } catch (error) {
       if (signal.aborted) throw error
-      throw new Error(`Permission denied: ${action}`)
+      const detail = errorMessage(error)
+      throw new Error(`Permission denied: ${action}${detail ? `: ${detail}` : ""}`)
     }
     signal.throwIfAborted()
   }
@@ -112,15 +116,15 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
         "If the job fails to start, delete the check-in. If this call fails, fix what the error names; automations may also be turned off here.",
         "If the call is interrupted or its reply is lost, run automation_list before retrying, since the first request may have been saved.",
         "Pass exactly one of delay, at, every, or cron. Delete a repeating one with automation_delete, or set expires.",
-        "This session's automations stay with the directory they were created in.",
+        "Each automation runs in the directory it was created in.",
       ].join(" "),
       inputSchema: objectSchema(
         {
           prompt: stringSchema("Message sent to this session when the trigger fires."),
           delay: stringSchema('Fire once after this long, e.g. "90 seconds", "10 minutes", "2 hours". 10 seconds to 366 days.'),
-          at: stringSchema("Fire once at this time: ISO 8601 with an offset (e.g. 2026-12-20T18:30:00+08:00), or a wall-clock time read in tz (else the host's local time zone)."),
+          at: stringSchema("Fire once at this time: ISO 8601 with an offset (e.g. 2026-12-20T18:30:00+08:00), or a wall-clock time read in tz, else the directory's OpenCode timezone setting, else the host's time zone."),
           every: stringSchema('Repeat at this interval, at least 1 minute, e.g. "15 minutes".'),
-          cron: stringSchema("Repeat on a 5-field cron expression, at most once a minute, read in tz (else the host's local time zone)."),
+          cron: stringSchema("Repeat on a 5-field cron expression, at most once a minute, read in tz, else the directory's OpenCode timezone setting, else the host's time zone."),
           tz: stringSchema("IANA time zone for an at without an offset, or for cron, e.g. Asia/Taipei."),
           name: stringSchema("Short label shown in automation lists."),
           expires: stringSchema("Stop a repeating automation after this time (ISO 8601 with an offset)."),
@@ -145,7 +149,7 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
     },
     {
       name: "automation_list",
-      description: "List the automations this session created in its current directory. Mirrors experimental.automation.list.",
+      description: "List the automations this session created, as the host returns them: an automation is missing when automations are turned off in its directory, and listing fails when they are off in this session's current directory. Mirrors experimental.automation.list.",
       inputSchema: objectSchema({}),
       call: async (_args, signal) => {
         await assertAllowed("automation_list", signal)
@@ -161,7 +165,7 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
         if (!automationID) throw new Error("automation_delete requires an automationID")
         await assertAllowed("automation_delete", signal)
         if (!(await ownIds(signal)).has(automationID)) {
-          throw new Error(`Automation ${automationID} was not created by this session in its current directory`)
+          throw new Error(`Automation ${automationID} is not among the automations this session can manage (see automation_list)`)
         }
         signal.throwIfAborted()
         await api.delete({ automationID }, { signal })

@@ -9,9 +9,9 @@ export const MAX_TIMER_MS = 2_147_483_647
  * cap. Undefined when neither is set, so each consumer keeps its own default.
  */
 export function effectiveTurnCap(pluginCap: number | undefined, serverCap: number | undefined): number | undefined {
-  const cap = serverCap ?? pluginCap
-  if (cap === undefined || !Number.isFinite(cap) || cap < 0) return undefined
-  return Math.min(cap, MAX_TIMER_MS)
+  // An invalid override falls back to the plugin's cap instead of to the default.
+  const cap = [serverCap, pluginCap].find((value) => typeof value === "number" && Number.isFinite(value) && value >= 0)
+  return cap === undefined ? undefined : Math.min(cap, MAX_TIMER_MS)
 }
 
 /**

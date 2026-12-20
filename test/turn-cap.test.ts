@@ -8,6 +8,9 @@ test("a server's cap overrides the plugin's, is clamped to the timer limit, and 
   expect(effectiveTurnCap(undefined, 0)).toBe(0)
   expect(effectiveTurnCap(undefined, 30 * 86_400_000)).toBe(MAX_TIMER_MS)
   expect(effectiveTurnCap(undefined, undefined)).toBeUndefined()
+  // An invalid override inherits the plugin's cap rather than the default.
+  expect(effectiveTurnCap(60_000, -1)).toBe(60_000)
+  expect(effectiveTurnCap(undefined, Number.NaN)).toBeUndefined()
 })
 
 test("a reload drains for the longest turn any enabled server may run", () => {
