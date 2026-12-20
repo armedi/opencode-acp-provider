@@ -104,13 +104,15 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
         },
         ["prompt"],
       ),
-      call: async (args) => {
+      call: async (args, signal) => {
         const prompt = nonEmpty(args?.prompt)
         if (!prompt) throw new Error("automation_create requires a prompt")
         const trigger = triggerOf(args ?? {})
         const caller = (await ctx.session.get({ sessionID: sessionKey as never }).catch(() => undefined)) as any
         const directory = caller?.location?.directory ?? caller?.directory
         const expires = nonEmpty(args?.expires)
+        // An interrupted turn must not leave a schedule behind.
+        signal.throwIfAborted()
         const created = await api.create({
           name: nonEmpty(args?.name) ?? `wake: ${prompt.slice(0, 48)}`,
           trigger,
@@ -132,12 +134,13 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
       name: "automation_delete",
       description: "Delete an automation this session created, by id (aut_...).",
       inputSchema: objectSchema({ automationID: stringSchema("Automation id returned by automation_create.") }, ["automationID"]),
-      call: async (args) => {
+      call: async (args, signal) => {
         const automationID = nonEmpty(args?.automationID)
         if (!automationID) throw new Error("automation_delete requires an automationID")
         if (!(await ownIds()).has(automationID)) {
           throw new Error(`Automation ${automationID} was not created by this session`)
         }
+        signal.throwIfAborted()
         await api.delete({ automationID })
         return { automationID, deleted: true }
       },

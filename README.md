@@ -227,6 +227,9 @@ token per ACP session. Every tool is a 1:1 wrapper:
 | `session_interrupt` | `session.interrupt` |
 | `worktree_create` | `worktree.create` for the calling session's project (returns the actual directory) |
 | `worktree_remove` | `worktree.remove` |
+| `automation_create` | `experimental.automation.create` with a prompt action back to the calling session (`delay`, `at`, `every` or `cron`; `delay` becomes an absolute `at`). Lets an agent end its turn while long work runs, instead of waiting until `promptTimeoutMs` cuts the turn off. Shell actions are not offered, since they would run outside the agent's approval flow |
+| `automation_list` | `experimental.automation.list` for automations the calling session created |
+| `automation_delete` | `experimental.automation.delete`, only for automations the calling session created |
 
 The wrapped builtins (`subagent`, `question`, `todowrite`) assert their own permissions. The
 `session_*` tools are normally client-only, so they assert a `session` permission on the target id:
@@ -330,7 +333,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | `mode` | `string` | ACP session mode applied to pooled sessions, e.g. `accept-edits`, `auto`, or `plan`. |
 | `meta` | `object` | ACP `_meta` passed to `session/new`. |
 | `autoApprove` | `boolean` | Auto-approve `session/request_permission` requests. Defaults to `true`. When `false`, each request goes through OpenCode's permission prompt (action `acp_tool`) and requests without an OpenCode session are denied. A question encoded as a permission request is never auto-approved and is declined instead. |
-| `promptTimeoutMs` | `number` | How long one ACP turn of this agent may run, overriding the plugin-level `promptTimeoutMs`, e.g. a longer cap for an agent that runs long jobs. |
+| `promptTimeoutMs` | `number` | How long one ACP turn of this agent may run, overriding the plugin-level `promptTimeoutMs`, e.g. a longer cap for an agent that runs long jobs. It covers prompt turns and unsolicited continuation turns; how long a session stays busy for a background command still follows the plugin-level value. |
 | `skills` | `boolean` | Expose OpenCode's skills through this agent's native skill discovery. Defaults to `true`. See [Skills](#skills). |
 | `disabled` | `boolean` | Skip the server without deleting its configuration. |
 

@@ -25,7 +25,9 @@ test("builds exactly one trigger, turning a delay into an absolute time", () => 
   expect(() => triggerOf({ delay: "10 minutes", every: "1 hour" })).toThrow("exactly one")
 })
 
-function fakeContext(options: { automation?: boolean } = {}) {
+function fakeContext(options: { automation?: boolean; wrapped?: boolean } = {}) {
+  // The 2.6.3 plugin API returns the value itself; some hosts wrap it in `{ data }`.
+  const reply = (value: unknown) => (options.wrapped ? { data: value } : value)
   const created: any[] = []
   const deleted: string[] = []
   const automations = [{ id: "aut_mine" }]
@@ -38,9 +40,9 @@ function fakeContext(options: { automation?: boolean } = {}) {
             automation: {
               create: async (input: any) => {
                 created.push(input)
-                return { data: { id: "aut_new", ...input } }
+                return reply({ id: "aut_new", ...input })
               },
-              list: async (input: any) => ({ data: input?.sessionID === "ses_caller" ? automations : [] }),
+              list: async (input: any) => reply(input?.sessionID === "ses_caller" ? automations : []),
               delete: async (input: any) => {
                 deleted.push(input.automationID)
               },
@@ -83,4 +85,23 @@ test("lists and deletes only the calling session's automations", async () => {
   await expect(tool(tools, "automation_delete").call({ automationID: "aut_other" }, new AbortController().signal))
     .rejects.toThrow("was not created by this session")
   expect(deleted).toEqual(["aut_mine"])
+})
+
+test("accepts replies wrapped in data", async () => {
+  const { ctx } = fakeContext({ wrapped: true })
+  const tools = automationTools(ctx, "ses_caller")
+  const created: any = await tool(tools, "automation_create").call({ delay: "1 minute", prompt: "Check" }, new AbortController().signal)
+  expect(created.id).toBe("aut_new")
+  expect(await tool(tools, "automation_list").call({}, new AbortController().signal)).toEqual([{ id: "aut_mine" }])
+})
+
+test("an interrupted turn creates or deletes nothing", async () => {
+  const { ctx, created, deleted } = fakeContext()
+  const tools = automationTools(ctx, "ses_caller")
+  const aborted = new AbortController()
+  aborted.abort()
+  await expect(tool(tools, "automation_create").call({ delay: "1 minute", prompt: "Check" }, aborted.signal)).rejects.toThrow()
+  await expect(tool(tools, "automation_delete").call({ automationID: "aut_mine" }, aborted.signal)).rejects.toThrow()
+  expect(created).toEqual([])
+  expect(deleted).toEqual([])
 })
