@@ -189,3 +189,35 @@ test("a cancel after approval and the call raises no stray rejection", async () 
     process.off("unhandledRejection", onRejection)
   }
 })
+
+test("a cancel that wins over a pending approval stays quiet when the abandoned approval later fails", async () => {
+  const stray: unknown[] = []
+  const onRejection = (reason: unknown) => stray.push(reason)
+  process.on("unhandledRejection", onRejection)
+  let reject!: (error: Error) => void
+  const created: unknown[] = []
+  const ctx = {
+    permission: { assert: () => new Promise<void>((_resolve, fail) => (reject = fail)) },
+    experimental: {
+      automation: {
+        create: async (input: unknown) => created.push(input),
+        list: async () => [],
+        delete: async () => {},
+      },
+    },
+  }
+  try {
+    const controller = new AbortController()
+    const pending = tool(automationTools(ctx as never, "ses_caller"), "automation_create")
+      .call({ delay: "1 minute", prompt: "Check" }, controller.signal)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    controller.abort()
+    await expect(pending).rejects.toThrow()
+    reject(new Error("denied after cancel"))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(stray).toEqual([])
+    expect(created).toEqual([])
+  } finally {
+    process.off("unhandledRejection", onRejection)
+  }
+})

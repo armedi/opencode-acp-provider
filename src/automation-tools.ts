@@ -49,11 +49,10 @@ async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T
     stop = () => signal.removeEventListener("abort", abort)
   })
   try {
+    // The race also handles a later rejection of abandoned work.
     return await Promise.race([work, aborted])
   } finally {
     stop?.()
-    // Abandoned work may still fail later; that outcome no longer matters.
-    work.catch(() => {})
   }
 }
 
@@ -111,9 +110,11 @@ export function automationTools(ctx: Plugin.Context, sessionKey: string): Automa
     // A cancelled call must not raise an approval prompt.
     signal.throwIfAborted()
     try {
-      const asserted = ctx.permission.assert({ sessionID: sessionKey, action, resources: ["*"], metadata: { tool: action } } as never)
       // The plugin API cannot cancel an assertion, so a pending approval prompt stays up; the call still settles now.
-      await untilAborted(Promise.resolve(asserted), signal)
+      await untilAborted(
+        ctx.permission.assert({ sessionID: sessionKey, action, resources: ["*"], metadata: { tool: action } } as never),
+        signal,
+      )
     } catch (error) {
       if (signal.aborted) throw error
       const detail = errorMessage(error)
