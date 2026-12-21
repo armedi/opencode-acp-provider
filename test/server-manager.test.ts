@@ -1200,4 +1200,17 @@ test("excludeModels hides matching models, and excluding all of them is reported
   } finally {
     await none.stop()
   }
+
+  // A single string is one pattern, and the report still names it.
+  const single = new AcpServerManager({
+    servers: [{ id: "fake", command: [process.execPath, agent], excludeModels: "*" as unknown as string[] }],
+    defaultCwd: dir,
+    agents: agentPool(),
+  })
+  try {
+    await single.initialize()
+    expect(single.get("fake")?.error).toContain('advertised no model left by "excludeModels" (*)')
+  } finally {
+    await single.stop()
+  }
 })

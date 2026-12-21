@@ -16,7 +16,7 @@ import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
 import { runSetup } from "./setup.ts"
-import { visibleModels } from "./model-filter.ts"
+import { exclusionPatterns, visibleModels } from "./model-filter.ts"
 import {
   isUnsolicitedActivity,
   unsolicitedSummary,
@@ -849,9 +849,10 @@ export class AcpServerManager {
       }
       if (!models.length) {
         state.retryable = false
+        const excluded = exclusionPatterns(config.id, config.excludeModels)
         const filters = [
           config.models?.length ? `"models" (${config.models.join(", ")})` : "",
-          config.excludeModels?.length ? `"excludeModels" (${config.excludeModels.join(", ")})` : "",
+          excluded.length ? `"excludeModels" (${excluded.join(", ")})` : "",
         ].filter(Boolean).join(" and ")
         throw new Error(`ACP server "${config.id}" advertised no model left by ${filters}`)
       }

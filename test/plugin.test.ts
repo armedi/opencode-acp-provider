@@ -226,63 +226,6 @@ test("keeps cached models when the agent cannot start", async () => {
   }
 }, 10_000)
 
-test("drops a cached provider once discovery leaves it no model", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "acp-plugin-"))
-  try {
-    const transforms = new Set<ProviderTransform>()
-    const models = () => {
-      const ids: string[] = []
-      const editor = {
-        add: (provider: Parameters<Parameters<ProviderTransform>[0]["add"]>[0]) => {
-          ids.push(...provider.models.map((model) => model.modelID))
-        },
-      } as Parameters<ProviderTransform>[0]
-      for (const transform of transforms) transform(editor)
-      return ids.sort()
-    }
-    const values = new Map<string, unknown>()
-    const removed: string[] = []
-    const config = { id: "fake", command: [process.execPath, agent], excludeModels: ["*"] }
-    values.set(inventoryKey(config), { v: 1, models: [{ id: "fast", name: "Fast" }], efforts: [] })
-    const registration = { dispose: async () => {} }
-    const cleanup = await plugin.setup({
-      location: { directory },
-      options: { skills: false, mcp: false, commands: false, logLevel: "error", servers: [config] },
-      provider: {
-        async transform(transform: ProviderTransform) {
-          transforms.add(transform)
-          return { dispose: async () => void transforms.delete(transform) }
-        },
-        async reload() {},
-      },
-      session: { hook: async () => registration },
-      storage: {
-        async get(key: string) {
-          return values.get(key)
-        },
-        async set(key: string, value: unknown) {
-          values.set(key, value)
-        },
-        async remove(key: string) {
-          removed.push(key)
-          values.delete(key)
-        },
-      },
-    } as unknown as Plugin.Context)
-    try {
-      expect(models()).toEqual(["fake::fast"])
-      const deadline = performance.now() + 5_000
-      while (models().length && performance.now() < deadline) await delay(10)
-      expect(models()).toEqual([])
-      expect(removed).toEqual([inventoryKey(config)])
-    } finally {
-      await cleanup?.()
-    }
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
-}, 10_000)
-
 test("bounds fallback provider requests without rewriting other providers' prompts", async () => {
   type Request = {
     model: { providerID: string }

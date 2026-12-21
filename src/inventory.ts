@@ -26,7 +26,6 @@ const MAX_MODELS = 1_000
 interface Storage {
   get(key: string): Promise<unknown>
   set(key: string, value: unknown): Promise<void>
-  remove?(key: string): Promise<void>
 }
 
 /**
@@ -34,6 +33,12 @@ interface Storage {
  * so the cache is shared across locations. The location is deliberately absent:
  * a worktree resolves its agent exactly like its parent checkout.
  */
+/** Patterns for the cache key, read leniently: a malformed value is reported by discovery, not here. */
+function excludeKey(value: unknown) {
+  const patterns = typeof value === "string" ? [value] : Array.isArray(value) ? value : []
+  return patterns.length ? { excludeModels: patterns } : {}
+}
+
 function cacheInput(config: AcpServerConfig) {
   return {
     command: Array.isArray(config.command) ? config.command : [config.command],
@@ -42,7 +47,7 @@ function cacheInput(config: AcpServerConfig) {
     ...(config.setup?.trim() ? { setup: config.setup.trim() } : {}),
     models: config.models ?? null,
     // Only when set, so configurations without it keep their cached inventory.
-    ...(config.excludeModels?.length ? { excludeModels: config.excludeModels } : {}),
+    ...excludeKey(config.excludeModels),
   }
 }
 
@@ -95,14 +100,6 @@ export async function readInventory(storage: Storage | undefined, config: AcpSer
   } catch {
     return undefined
   }
-}
-
-/** Drop a stored inventory that discovery has shown to be wrong, so the next start does not register it again. */
-export async function forgetInventory(storage: Storage | undefined, config: AcpServerConfig) {
-  if (!storage) return
-  const key = inventoryKey(config)
-  if (typeof storage.remove === "function") await storage.remove(key)
-  else await storage.set(key, null)
 }
 
 export async function writeInventory(storage: Storage | undefined, config: AcpServerConfig, inventory: AcpInventory) {
