@@ -55,24 +55,35 @@ export function defaultDetectEnv(): DetectEnv {
   }
 }
 
+/** A Windows path with a drive letter or a UNC share; `\tools` is relative to the current drive. */
+const FULL_WINDOWS_PATH = /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i
+
 /**
- * PATH directories in order. Only absolute ones count: a relative entry would resolve against the service's working
- * directory here but against the session directory when the agent is spawned, so they could name different files.
+ * PATH directories in order. Only fully qualified ones count: a relative entry would resolve against the service's
+ * working directory (or drive) here but against the session's when the agent is spawned, so they could name
+ * different files.
  */
 function pathDirs(env: DetectEnv) {
-  const path = env.platform === "win32" ? win32 : posix
-  const seen = new Set<string>()
+  const windows = env.platform === "win32"
   const dirs: string[] = []
-  for (const raw of env.path.split(path.delimiter)) {
+  for (const raw of env.path.split(windows ? win32.delimiter : posix.delimiter)) {
     // Windows allows a PATH entry wrapped in quotes.
-    const dir = env.platform === "win32" ? raw.trim().replace(/^"(.*)"$/, "$1") : raw
-    if (!dir || !path.isAbsolute(dir)) continue
-    const key = env.platform === "win32" ? dir.toLowerCase() : dir
-    if (seen.has(key)) continue
-    seen.add(key)
-    dirs.push(dir)
+    const dir = windows ? raw.trim().replace(/^"(.*)"$/, "$1") : raw
+    if (!dir || !(windows ? FULL_WINDOWS_PATH.test(dir) : posix.isAbsolute(dir))) continue
+    if (!dirs.includes(dir)) dirs.push(dir)
   }
   return dirs
+}
+
+/**
+ * `dir` with `parts` appended. The PATH directory is kept as written rather than normalized, so `..` after a
+ * symlink resolves on the file system the way the shell would.
+ */
+function inDir(env: DetectEnv, dir: string, ...parts: string[]) {
+  const separator = env.platform === "win32" ? "\\" : "/"
+  const path = env.platform === "win32" ? win32 : posix
+  const trimmed = dir.replace(env.platform === "win32" ? /[\\/]+$/ : /\/+$/, "")
+  return `${trimmed}${separator}${path.join(...parts)}`
 }
 
 /**
@@ -81,18 +92,17 @@ function pathDirs(env: DetectEnv) {
  * the `node.exe` next to the shim as the shim does.
  */
 function findAgent(env: DetectEnv, agent: KnownAgent, dirs: string[]) {
-  const path = env.platform === "win32" ? win32 : posix
-  const node = () => dirs.map((dir) => path.join(dir, "node.exe")).find(env.isExecutable)
+  const node = () => dirs.map((dir) => inDir(env, dir, "node.exe")).find(env.isExecutable)
   for (const dir of dirs) {
-    const executable = path.join(dir, env.platform === "win32" ? `${agent.bin}.exe` : agent.bin)
+    const executable = inDir(env, dir, env.platform === "win32" ? `${agent.bin}.exe` : agent.bin)
     if (env.isExecutable(executable)) return [executable]
-    if (env.platform !== "win32" || !agent.npm || !env.isExecutable(path.join(dir, `${agent.bin}.cmd`))) continue
-    const packageDir = path.join(dir, "node_modules", ...agent.npm.split("/"))
-    const manifest = env.readJson(path.join(packageDir, "package.json")) as { bin?: unknown } | undefined
+    if (env.platform !== "win32" || !agent.npm || !env.isExecutable(inDir(env, dir, `${agent.bin}.cmd`))) continue
+    const packageParts = ["node_modules", ...agent.npm.split("/")]
+    const manifest = env.readJson(inDir(env, dir, ...packageParts, "package.json")) as { bin?: unknown } | undefined
     const bin = typeof manifest?.bin === "string" ? manifest.bin : (manifest?.bin as Record<string, unknown> | undefined)?.[agent.bin]
     if (typeof bin !== "string") continue
-    const entry = path.join(packageDir, bin)
-    const runtime = [path.join(dir, "node.exe")].find(env.isExecutable) ?? node()
+    const entry = inDir(env, dir, ...packageParts, bin)
+    const runtime = [inDir(env, dir, "node.exe")].find(env.isExecutable) ?? node()
     if (env.isExecutable(entry) && runtime) return [runtime, entry]
   }
   return undefined

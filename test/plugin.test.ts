@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -529,7 +530,9 @@ test.skipIf(process.platform === "win32")(
     const bin = join(directory, "bin")
     await mkdir(bin)
     await writeFile(join(bin, "grok"), `#!/bin/sh\nexec "${process.execPath}" "${agent}" "$@"\n`, { mode: 0o755 })
-    await writeFile(join(bin, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o755 })
+    // Leaves a marker before failing, so the test can tell it was detected and started.
+    const agyStarted = join(directory, "agy-started")
+    await writeFile(join(bin, "agy"), `#!/bin/sh\n: > "${agyStarted}"\nexit 1\n`, { mode: 0o755 })
     const transforms = new Set<ProviderTransform>()
     const models = () => {
       const ids: string[] = []
@@ -559,7 +562,8 @@ test.skipIf(process.platform === "win32")(
     const setup = Promise.resolve(plugin.setup(ctx))
     try {
       const deadline = performance.now() + 5_000
-      while (models().length < 2 && performance.now() < deadline) await delay(10)
+      while ((models().length < 2 || !existsSync(agyStarted)) && performance.now() < deadline) await delay(10)
+      expect(existsSync(agyStarted)).toBe(true)
       expect(models()).toEqual(["grok::fast", "grok::slow"])
     } finally {
       process.env.PATH = path

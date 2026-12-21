@@ -29,6 +29,22 @@ test("ignores relative PATH entries, which would resolve differently when the ag
   ])
 })
 
+test("on Windows accepts drive and UNC paths but not ones relative to the current drive", () => {
+  const found = detectAgents(env("win32", "\\tools;/tools;\\\\server\\share\\bin", [
+    "\\tools\\agy.exe",
+    "/tools\\agy.exe",
+    "\\\\server\\share\\bin\\grok.exe",
+  ]))
+  expect(found).toEqual([{ id: "grok", name: "Grok (ACP)", command: ["\\\\server\\share\\bin\\grok.exe", "agent", "stdio"] }])
+})
+
+test("keeps PATH directories as written: different case, and .. after a possible symlink", () => {
+  expect(detectAgents(env("win32", "C:\\tools\\Bin;C:\\tools\\bin", ["C:\\tools\\bin\\agy.exe"]))[0]?.command[0])
+    .toBe("C:\\tools\\bin\\agy.exe")
+  expect(detectAgents(env("linux", "/opt/link/../bin/", ["/opt/link/../bin/grok"]))[0]?.command[0])
+    .toBe("/opt/link/../bin/grok")
+})
+
 const npm = "C:\\Users\\me\\AppData\\Roaming\\npm"
 const claudePackage = win32.join(npm, "node_modules", "@agentclientprotocol", "claude-agent-acp")
 const claudeManifest = { [win32.join(claudePackage, "package.json")]: { bin: { "claude-agent-acp": "dist/index.js" } } }
