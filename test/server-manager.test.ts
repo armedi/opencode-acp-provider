@@ -1203,7 +1203,7 @@ test("excludeModels hides matching models, and excluding all of them is reported
 
   // A single string is one pattern, and the report still names it.
   const single = new AcpServerManager({
-    servers: [{ id: "fake", command: [process.execPath, agent], excludeModels: "*" as unknown as string[] }],
+    servers: [{ id: "fake", command: [process.execPath, agent], excludeModels: "*" }],
     defaultCwd: dir,
     agents: agentPool(),
   })

@@ -58,7 +58,7 @@ export interface AcpServerConfig {
   /** Optional allowlist of ACP model ids to expose. */
   models?: string[]
   /** ACP model ids to hide, after `models`; `*` matches any run of characters, e.g. `claude-*`. */
-  excludeModels?: string[]
+  excludeModels?: string | string[]
   /** Default ACP model for direct tool calls. */
   model?: string
   /** ACP reasoning effort for pooled sessions, e.g. "off", "low", "high". */

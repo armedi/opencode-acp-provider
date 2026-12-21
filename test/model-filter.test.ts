@@ -24,6 +24,9 @@ test("a configuration without exclusions keeps its cached inventory key", () => 
   const config = { id: "agy", command: ["agy", "acp"], models: ["gemini-4-neon"] }
   expect(inventoryKey({ ...config, excludeModels: [] })).toBe(inventoryKey(config))
   expect(inventoryKey({ ...config, excludeModels: ["claude-*"] })).not.toBe(inventoryKey(config))
+  expect(inventoryKey({ ...config, excludeModels: "claude-*" })).toBe(inventoryKey({ ...config, excludeModels: ["claude-*"] }))
+  // A malformed value must not reuse the inventory cached without exclusions.
+  expect(inventoryKey({ ...config, excludeModels: false as never })).not.toBe(inventoryKey(config))
 })
 
 test("accepts a single pattern as a string and rejects other shapes with the server named", () => {
