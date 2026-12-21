@@ -16,6 +16,7 @@ import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
 import { runSetup } from "./setup.ts"
+import { visibleModels } from "./model-filter.ts"
 import {
   isUnsolicitedActivity,
   unsolicitedSummary,
@@ -56,6 +57,8 @@ export interface AcpServerConfig {
   share?: boolean
   /** Optional allowlist of ACP model ids to expose. */
   models?: string[]
+  /** ACP model ids to hide, after `models`; `*` matches any run of characters, e.g. `claude-*`. */
+  excludeModels?: string[]
   /** Default ACP model for direct tool calls. */
   model?: string
   /** ACP reasoning effort for pooled sessions, e.g. "off", "low", "high". */
@@ -800,7 +803,7 @@ export class AcpServerManager {
     try {
       // The allowlist is a local view, not part of what the agent advertises.
       const { command, args } = normalizeCommand(config.command)
-      const agent = inventoryKey({ ...config, command: [command, ...args], models: undefined })
+      const agent = inventoryKey({ ...config, command: [command, ...args], models: undefined, excludeModels: undefined })
       const commandCwd = !isAbsolute(launch.command) && /[\\/]/.test(launch.command) ? launch.cwd : undefined
       const key = JSON.stringify([agent, config.cwd ?? commandCwd])
       const cached = this.agents.catalogs.get(key)
@@ -831,8 +834,7 @@ export class AcpServerManager {
       }
       const catalog = await discovery
       this.assertLive()
-      const allow = config.models?.length ? new Set(config.models) : undefined
-      const visible = () => allow ? catalog.models.filter((model) => allow.has(model.id)) : catalog.models
+      const visible = () => visibleModels(catalog.models, config)
       const models = visible()
       if (!catalog.modelConfigID && config.model && config.model !== catalog.defaultModel) {
         state.retryable = false
@@ -840,7 +842,11 @@ export class AcpServerManager {
       }
       if (!models.length) {
         state.retryable = false
-        throw new Error(`ACP server "${config.id}" advertised no model matching "models" (${config.models?.join(", ")})`)
+        const filters = [
+          config.models?.length ? `"models" (${config.models.join(", ")})` : "",
+          config.excludeModels?.length ? `"excludeModels" (${config.excludeModels.join(", ")})` : "",
+        ].filter(Boolean).join(" and ")
+        throw new Error(`ACP server "${config.id}" advertised no model left by ${filters}`)
       }
       if (config.model && !models.some((model) => model.id === config.model)) {
         this.log(

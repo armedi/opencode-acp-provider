@@ -40,6 +40,8 @@ function cacheInput(config: AcpServerConfig) {
     ...(config.meta ? { meta: config.meta } : {}),
     ...(config.setup?.trim() ? { setup: config.setup.trim() } : {}),
     models: config.models ?? null,
+    // Only when set, so configurations without it keep their cached inventory.
+    ...(config.excludeModels?.length ? { excludeModels: config.excludeModels } : {}),
   }
 }
 
