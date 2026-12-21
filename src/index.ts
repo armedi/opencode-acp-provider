@@ -178,9 +178,9 @@ export default Plugin.define({
       write(`[acp] ${level}: ${message}`)
     }
     debugLog("info", "setup started")
-    for (const server of servers.slice(configured.length)) {
-      log("info", `detected ACP agent "${server.id}": ${[server.command].flat().join(" ")}`)
-    }
+    const detected = servers.slice(configured.length)
+    if (detected.length) log("info", `detected ACP agents: ${detected.map((server) => server.id).join(", ")}`)
+    for (const server of detected) log("debug", `detected ACP agent "${server.id}": ${[server.command].flat().join(" ")}`)
     const setupStartedAt = Date.now()
 
     // Servers with the AI SDK hook can show the agent's own tools as native

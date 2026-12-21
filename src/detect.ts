@@ -1,5 +1,5 @@
 import { accessSync, constants, readFileSync, statSync } from "node:fs"
-import { join } from "node:path"
+import { posix, win32 } from "node:path"
 import type { AcpServerConfig } from "./server-manager.ts"
 
 /** What detection reads from the machine, so tests can supply their own. */
@@ -55,48 +55,56 @@ export function defaultDetectEnv(): DetectEnv {
   }
 }
 
+/**
+ * PATH directories in order. Only absolute ones count: a relative entry would resolve against the service's working
+ * directory here but against the session directory when the agent is spawned, so they could name different files.
+ */
 function pathDirs(env: DetectEnv) {
-  return env.path.split(env.platform === "win32" ? ";" : ":").filter(Boolean)
-}
-
-/** The first `name` on PATH that can be run as is: `name.exe` on Windows, `name` elsewhere. */
-function findExecutable(env: DetectEnv, name: string) {
-  const file = env.platform === "win32" ? `${name}.exe` : name
-  for (const dir of pathDirs(env)) {
-    const candidate = join(dir, file)
-    if (env.isExecutable(candidate)) return candidate
+  const path = env.platform === "win32" ? win32 : posix
+  const seen = new Set<string>()
+  const dirs: string[] = []
+  for (const raw of env.path.split(path.delimiter)) {
+    // Windows allows a PATH entry wrapped in quotes.
+    const dir = env.platform === "win32" ? raw.trim().replace(/^"(.*)"$/, "$1") : raw
+    if (!dir || !path.isAbsolute(dir)) continue
+    const key = env.platform === "win32" ? dir.toLowerCase() : dir
+    if (seen.has(key)) continue
+    seen.add(key)
+    dirs.push(dir)
   }
-  return undefined
+  return dirs
 }
 
 /**
- * On Windows an npm-installed adapter is a `.cmd` shim, which cannot be spawned without a shell. Run its package's
- * entry script with node instead, the same launch a hand-written server entry uses there.
+ * The launch for `agent` from the first PATH directory that provides it: the executable itself, or on Windows an
+ * npm `.cmd` shim, which cannot be spawned without a shell, run as `node <entry>` the way the shim would, preferring
+ * the `node.exe` next to the shim as the shim does.
  */
-function findNpmEntry(env: DetectEnv, agent: KnownAgent) {
-  if (!agent.npm) return undefined
-  const node = findExecutable(env, "node")
-  if (!node) return undefined
-  for (const dir of pathDirs(env)) {
-    if (!env.isExecutable(join(dir, `${agent.bin}.cmd`))) continue
-    const packageDir = join(dir, "node_modules", ...agent.npm.split("/"))
-    const manifest = env.readJson(join(packageDir, "package.json")) as { bin?: unknown } | undefined
+function findAgent(env: DetectEnv, agent: KnownAgent, dirs: string[]) {
+  const path = env.platform === "win32" ? win32 : posix
+  const node = () => dirs.map((dir) => path.join(dir, "node.exe")).find(env.isExecutable)
+  for (const dir of dirs) {
+    const executable = path.join(dir, env.platform === "win32" ? `${agent.bin}.exe` : agent.bin)
+    if (env.isExecutable(executable)) return [executable]
+    if (env.platform !== "win32" || !agent.npm || !env.isExecutable(path.join(dir, `${agent.bin}.cmd`))) continue
+    const packageDir = path.join(dir, "node_modules", ...agent.npm.split("/"))
+    const manifest = env.readJson(path.join(packageDir, "package.json")) as { bin?: unknown } | undefined
     const bin = typeof manifest?.bin === "string" ? manifest.bin : (manifest?.bin as Record<string, unknown> | undefined)?.[agent.bin]
     if (typeof bin !== "string") continue
-    const entry = join(packageDir, bin)
-    if (env.isExecutable(entry)) return [node, entry]
+    const entry = path.join(packageDir, bin)
+    const runtime = [path.join(dir, "node.exe")].find(env.isExecutable) ?? node()
+    if (env.isExecutable(entry) && runtime) return [runtime, entry]
   }
   return undefined
 }
 
 /** ACP agents installed on this machine, as server entries with default settings. */
 export function detectAgents(env: DetectEnv = defaultDetectEnv()): AcpServerConfig[] {
+  const dirs = pathDirs(env)
   const found: AcpServerConfig[] = []
   for (const agent of KNOWN_AGENTS) {
-    const executable = findExecutable(env, agent.bin)
-    const launch = executable ? [executable] : env.platform === "win32" ? findNpmEntry(env, agent) : undefined
-    if (!launch) continue
-    found.push({ id: agent.id, name: agent.name, command: [...launch, ...agent.args] })
+    const launch = findAgent(env, agent, dirs)
+    if (launch) found.push({ id: agent.id, name: agent.name, command: [...launch, ...agent.args] })
   }
   return found
 }

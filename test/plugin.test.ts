@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -515,6 +515,55 @@ test.each(backgroundScenarios)(
       await delay(150)
       expect(synthetics).toHaveLength(1)
     } finally {
+      await cleanup?.()
+      await rm(directory, { recursive: true, force: true })
+    }
+  },
+  10_000,
+)
+
+test.skipIf(process.platform === "win32")(
+  "with no servers configured, registers the agents found on PATH and keeps one that fails from blocking another",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "acp-detect-"))
+    const bin = join(directory, "bin")
+    await mkdir(bin)
+    await writeFile(join(bin, "grok"), `#!/bin/sh\nexec "${process.execPath}" "${agent}" "$@"\n`, { mode: 0o755 })
+    await writeFile(join(bin, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o755 })
+    const transforms = new Set<ProviderTransform>()
+    const models = () => {
+      const ids: string[] = []
+      const editor = {
+        add: (provider: Parameters<Parameters<ProviderTransform>[0]["add"]>[0]) => {
+          ids.push(...provider.models.map((model) => model.modelID))
+        },
+      } as Parameters<ProviderTransform>[0]
+      for (const transform of transforms) transform(editor)
+      return ids.sort()
+    }
+    const registration = { dispose: async () => {} }
+    const ctx = {
+      location: { directory },
+      options: { skills: false, mcp: false, commands: false, logLevel: "error" },
+      provider: {
+        async transform(transform: ProviderTransform) {
+          transforms.add(transform)
+          return { dispose: async () => void transforms.delete(transform) }
+        },
+        async reload() {},
+      },
+      session: { hook: async () => registration },
+    } as unknown as Plugin.Context
+    const path = process.env.PATH
+    process.env.PATH = bin
+    const setup = Promise.resolve(plugin.setup(ctx))
+    try {
+      const deadline = performance.now() + 5_000
+      while (models().length < 2 && performance.now() < deadline) await delay(10)
+      expect(models()).toEqual(["grok::fast", "grok::slow"])
+    } finally {
+      process.env.PATH = path
+      const cleanup = await setup.catch(() => undefined)
       await cleanup?.()
       await rm(directory, { recursive: true, force: true })
     }
