@@ -835,7 +835,14 @@ export class AcpServerManager {
       const catalog = await discovery
       this.assertLive()
       const visible = () => visibleModels(catalog.models, config)
-      const models = visible()
+      let models: AcpModelInfo[]
+      try {
+        models = visible()
+      } catch (error) {
+        // A malformed filter fails the same way on every attempt.
+        state.retryable = false
+        throw error
+      }
       if (!catalog.modelConfigID && config.model && config.model !== catalog.defaultModel) {
         state.retryable = false
         throw new Error(`ACP server "${config.id}" does not expose an ACP model selector; use "default" or omit "model"`)

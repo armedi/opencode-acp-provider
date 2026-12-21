@@ -26,6 +26,7 @@ const MAX_MODELS = 1_000
 interface Storage {
   get(key: string): Promise<unknown>
   set(key: string, value: unknown): Promise<void>
+  remove?(key: string): Promise<void>
 }
 
 /**
@@ -94,6 +95,14 @@ export async function readInventory(storage: Storage | undefined, config: AcpSer
   } catch {
     return undefined
   }
+}
+
+/** Drop a stored inventory that discovery has shown to be wrong, so the next start does not register it again. */
+export async function forgetInventory(storage: Storage | undefined, config: AcpServerConfig) {
+  if (!storage) return
+  const key = inventoryKey(config)
+  if (typeof storage.remove === "function") await storage.remove(key)
+  else await storage.set(key, null)
 }
 
 export async function writeInventory(storage: Storage | undefined, config: AcpServerConfig, inventory: AcpInventory) {

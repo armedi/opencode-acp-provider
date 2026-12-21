@@ -21,7 +21,7 @@ import { createBackgroundHold } from "./background-hold.ts"
 import { createSteering, type LocalService } from "./steering.ts"
 import { createSkillMirror } from "./skills.ts"
 import { createCommandBridge } from "./commands.ts"
-import { effortLevels, readInventory, writeInventory, type AcpInventory } from "./inventory.ts"
+import { effortLevels, readInventory, writeInventory, type AcpInventory, forgetInventory } from "./inventory.ts"
 import { debugLog } from "./debug.ts"
 import { agentName, errorMessage } from "./util.ts"
 
@@ -320,6 +320,7 @@ export default Plugin.define({
     const retryTimers = new Set<ReturnType<typeof setTimeout>>()
     const registrations: Awaited<ReturnType<typeof ctx.provider.transform>>[] = []
     const registered = new Set<string>()
+    const providerRegistrations = new Map<string, { dispose: () => Promise<void> }>()
     const providerIDs = new Map<string, string>()
     /** The inventory a registered provider currently exposes, keyed by server id. */
     const inventories = new Map<string, AcpInventory>()
@@ -400,7 +401,24 @@ export default Plugin.define({
       }
       registrations.push(registration)
       registered.add(state.config.id)
+      providerRegistrations.set(state.config.id, registration)
       return true
+    }
+
+    /** Withdraw a provider registered from a cached inventory that live discovery has ruled out. */
+    const unregisterProvider = async (state: AcpServerState) => {
+      const registration = providerRegistrations.get(state.config.id)
+      providerRegistrations.delete(state.config.id)
+      registered.delete(state.config.id)
+      inventories.delete(state.config.id)
+      if (registration) {
+        const index = registrations.indexOf(registration)
+        if (index >= 0) registrations.splice(index, 1)
+        await registration.dispose().catch(() => {})
+      }
+      await forgetInventory(ctx.storage, state.config).catch((error) => {
+        log("warn", `could not forget the cached models of "${state.config.id}": ${errorMessage(error)}`)
+      })
     }
 
     const sameInventory = (left: AcpInventory | undefined, right: AcpInventory) => {
@@ -730,6 +748,13 @@ export default Plugin.define({
             return
           }
           if (disposed) return
+          if (registered.has(state.config.id) && state.retryable === false) {
+            // Discovery ran and left no usable model (for example everything is filtered out), so the cached list is
+            // stale rather than merely unrefreshed.
+            log("error", `ACP server "${state.config.id}" cannot be registered: ${state.error ?? "no models available"}; dropping its cached models`)
+            await unregisterProvider(state)
+            return
+          }
           if (registered.has(state.config.id)) {
             log(
               "warn",
