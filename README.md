@@ -77,6 +77,14 @@ Tested with the plugin. Each needs its launch command plus the agent-specific se
 other section applies to all of them. Disabling an agent's own subagent and ask-user tools routes
 delegation and questions through the MCP bridge instead of a second hidden agent loop.
 
+With no `servers` configured, the plugin detects the agents installed on `PATH` and registers them
+with default settings: `claude-agent-acp` (id `claude`), `codex-acp` (`codex`), `agy` (`agy`, with
+`acp --process-per-session`) and `grok` (`grok`, with `agent stdio`). On Windows an npm-installed adapter is
+started as `node <its entry script>`, since its `.cmd` shim cannot be spawned without a shell. Set
+`"autoDetect": true` to add detected agents next to configured servers (a configured id wins), or `false` to turn
+detection off. Command Code is not detected; configure it explicitly. The detected commands are logged at
+`info`. Add a server entry when an agent needs the settings below.
+
 | Server | Command | Auth | Native orchestration tools |
 | --- | --- | --- | --- |
 | Antigravity (`agy`) | `["agy", "acp", "--process-per-session"]` | `agy acp --login` or `GEMINI_API_KEY` | `PreToolUse` hook |
@@ -337,6 +345,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 
 | Option | Meaning |
 | --- | --- |
+| `autoDetect` | Register the ACP agents found on `PATH` as servers (see [Agents](#agents)). Defaults to `true` when `servers` is empty and `false` otherwise; a configured server with the same id wins. |
 | `logLevel` | `debug`, `info` (default), `warn`, or `error`. Debug logs also go to `$OPENCODE_ACP_PROVIDER_LOG` (default `opencode-acp-provider-<uid>.log` in the OS temp directory, truncated at 10 MB). |
 | `includeSystem` | Include OpenCode's system message in the ACP prompt. Defaults to `false`; the agent uses its own instructions. Either way, the `<system-*>` blocks OpenCode puts in user messages (such as `<system-reminder>` and `<system-update>`) are always removed before the prompt reaches the agent. |
 | `historyTurns` | Turns of history replayed into a brand new ACP session. Defaults to `16`. |

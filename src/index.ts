@@ -24,6 +24,7 @@ import { createCommandBridge } from "./commands.ts"
 import { effortLevels, readInventory, writeInventory, type AcpInventory } from "./inventory.ts"
 import { debugLog } from "./debug.ts"
 import { agentName, errorMessage } from "./util.ts"
+import { resolveServers } from "./detect.ts"
 
 type LogLevel = "debug" | "info" | "warn" | "error"
 
@@ -41,6 +42,11 @@ function compactionOutcome(agent: string, result: AcpCompactResult) {
 
 interface AcpPluginOptions {
   servers?: AcpServerConfig[]
+  /**
+   * Add the ACP agents found on PATH (Claude Code, Codex, Antigravity, Grok) as servers. Defaults to true when
+   * `servers` is empty, so the plugin works without configuration; a configured server with the same id wins.
+   */
+  autoDetect?: boolean
   includeSystem?: boolean
   logLevel?: LogLevel
   /** Turns of history replayed into a brand new ACP session. Defaults to 16. */
@@ -157,7 +163,8 @@ export default Plugin.define({
   id: "acp-provider",
   async setup(ctx) {
     const options = (ctx.options ?? {}) as AcpPluginOptions
-    const servers = Array.isArray(options.servers) ? options.servers : []
+    const configured = Array.isArray(options.servers) ? options.servers : []
+    const servers = resolveServers(configured, options.autoDetect)
     if (!servers.length) return
 
     const levels: LogLevel[] = ["debug", "info", "warn", "error"]
@@ -171,6 +178,9 @@ export default Plugin.define({
       write(`[acp] ${level}: ${message}`)
     }
     debugLog("info", "setup started")
+    for (const server of servers.slice(configured.length)) {
+      log("info", `detected ACP agent "${server.id}": ${[server.command].flat().join(" ")}`)
+    }
     const setupStartedAt = Date.now()
 
     // Servers with the AI SDK hook can show the agent's own tools as native
