@@ -86,8 +86,9 @@ directory when the agent starts. On Windows an agent is found as `<name>.exe`, o
 because a `.cmd` shim cannot be spawned without a shell; the `node.exe` next to the shim is preferred, as the shim
 itself does. Installs that put the shim and the package elsewhere (pnpm, Bun, Volta) need a server entry.
 
-Linux distributions package an unrelated log parser as `/usr/bin/grok`, so a `grok` that resolves to that file is
-passed over and the search continues. If Grok Build itself is installed there, add a server entry.
+Linux distributions and Homebrew's `grok` formula package an unrelated log parser under the same name, so a `grok`
+that resolves to `/usr/bin/grok` or into `Cellar/grok/` is passed over and the search continues. If Grok Build
+itself is installed there, add a server entry.
 
 Set `"autoDetect": true` to add detected agents next to configured servers (a configured id wins), or `false` to
 turn detection off. Command Code is not detected; configure it explicitly. Detection reads the `PATH` of the

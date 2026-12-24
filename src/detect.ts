@@ -21,8 +21,8 @@ interface KnownAgent {
   args: string[]
   /** npm package that provides `bin`, so a Windows `.cmd` shim can be run as `node <entry>`. */
   npm?: string
-  /** Real path of an unrelated program that shares the name. */
-  unrelated?: string
+  /** Matches the real path of unrelated programs that share the name. */
+  unrelated?: RegExp
 }
 
 /**
@@ -39,8 +39,8 @@ const KNOWN_AGENTS: KnownAgent[] = [
     bin: "grok",
     args: ["agent", "stdio"],
     npm: "@xai-official/grok",
-    // Linux distributions package a log parser under this name. Grok Build installs elsewhere.
-    unrelated: "/usr/bin/grok",
+    // Linux distributions and a Homebrew formula package a log parser under this name. Grok Build installs elsewhere.
+    unrelated: /^\/usr\/bin\/grok$|\/Cellar\/grok\//,
   },
 ]
 
@@ -114,7 +114,7 @@ function findAgent(env: DetectEnv, agent: KnownAgent, dirs: string[]) {
   const node = () => dirs.map((dir) => inDir(env, dir, "node.exe")).find(env.isExecutable)
   for (const dir of dirs) {
     const executable = inDir(env, dir, env.platform === "win32" ? `${agent.bin}.exe` : agent.bin)
-    if (env.isExecutable(executable) && env.realPath(executable) !== agent.unrelated) return [executable]
+    if (env.isExecutable(executable) && !agent.unrelated?.test(env.realPath(executable))) return [executable]
     if (env.platform !== "win32" || !agent.npm || !env.isExecutable(inDir(env, dir, `${agent.bin}.cmd`))) continue
     const packageParts = ["node_modules", ...agent.npm.split("/")]
     const manifest = env.readJson(inDir(env, dir, ...packageParts, "package.json")) as { bin?: unknown } | undefined

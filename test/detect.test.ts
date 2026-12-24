@@ -103,12 +103,16 @@ test("on Windows skips an npm adapter when no node.exe can run it", () => {
   }))).toEqual([])
 })
 
-test("passes over a distribution's unrelated grok and finds Grok Build later on PATH", () => {
-  const files = ["/bin/grok", "/usr/bin/grok", "/home/me/.local/bin/grok"]
-  const links = { "/bin/grok": "/usr/bin/grok", "/home/me/.local/bin/grok": "/home/me/.grok/downloads/grok-1.0.116-linux-x86_64" }
+test("passes over a packaged log parser named grok and finds Grok Build later on PATH", () => {
+  const files = ["/bin/grok", "/usr/bin/grok", "/opt/homebrew/bin/grok", "/home/me/.local/bin/grok"]
+  const links = {
+    "/bin/grok": "/usr/bin/grok",
+    "/opt/homebrew/bin/grok": "/opt/homebrew/Cellar/grok/1.20110708.1/bin/grok",
+    "/home/me/.local/bin/grok": "/home/me/.grok/downloads/grok-1.0.116-linux-x86_64",
+  }
   const commands = (path: string) => detectAgents(env("linux", path, files, {}, links)).map((server) => server.command)
-  expect(commands("/bin:/usr/bin:/home/me/.local/bin")).toEqual([["/home/me/.local/bin/grok", "agent", "stdio"]])
-  expect(commands("/bin:/usr/bin")).toEqual([])
+  expect(commands("/bin:/usr/bin:/opt/homebrew/bin:/home/me/.local/bin")).toEqual([["/home/me/.local/bin/grok", "agent", "stdio"]])
+  expect(commands("/bin:/usr/bin:/opt/homebrew/bin")).toEqual([])
 })
 
 test("finds Grok Build wherever its installers put it", () => {
