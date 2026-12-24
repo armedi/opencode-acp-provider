@@ -26,12 +26,15 @@ test("a configuration without exclusions keeps its cached inventory key", () => 
   expect(inventoryKey({ ...config, excludeModels: ["claude-*"] })).not.toBe(inventoryKey(config))
   expect(inventoryKey({ ...config, excludeModels: "claude-*" })).toBe(inventoryKey({ ...config, excludeModels: ["claude-*"] }))
   // A malformed value must not reuse the inventory cached without exclusions.
-  expect(inventoryKey({ ...config, excludeModels: false as never })).not.toBe(inventoryKey(config))
+  for (const malformed of [false, null]) {
+    expect(inventoryKey({ ...config, excludeModels: malformed as never })).not.toBe(inventoryKey(config))
+  }
 })
 
 test("accepts a single pattern as a string and rejects other shapes with the server named", () => {
   expect(visibleModels(models, { id: "agy", excludeModels: "claude-*" }).map((model) => model.id))
     .toEqual(["gemini-4-neon", "gemini-helium", "gpt.5"])
+  expect(() => visibleModels(models, { id: "agy", excludeModels: null })).toThrow("must be an array of model id patterns")
   expect(() => visibleModels(models, { id: "agy", excludeModels: false })).toThrow('ACP server "agy": "excludeModels" must be an array')
   expect(() => visibleModels(models, { id: "agy", excludeModels: ["claude-*", 3] })).toThrow("must be an array of model id patterns")
 })

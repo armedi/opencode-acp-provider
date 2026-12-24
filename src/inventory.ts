@@ -38,7 +38,7 @@ interface Storage {
  * never picks up the inventory cached without exclusions.
  */
 function excludeKey(value: unknown) {
-  if (value === undefined || value === null) return {}
+  if (value === undefined) return {}
   if (typeof value === "string") return value ? { excludeModels: [value] } : {}
   if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
     const patterns = value.filter(Boolean)

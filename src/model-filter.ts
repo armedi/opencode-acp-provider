@@ -8,7 +8,7 @@ function matcher(pattern: string) {
 
 /** `excludeModels` as a list: a single string is one pattern, anything else is a configuration error. */
 export function exclusionPatterns(server: string | undefined, value: unknown): string[] {
-  if (value === undefined || value === null) return []
+  if (value === undefined) return []
   if (typeof value === "string") return value ? [value] : []
   if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value.filter(Boolean)
   throw new Error(`ACP server "${server ?? "?"}": "excludeModels" must be an array of model id patterns, e.g. ["claude-*"]`)
