@@ -178,7 +178,7 @@ export default Plugin.define({
       write(`[acp] ${level}: ${message}`)
     }
     debugLog("info", "setup started")
-    const detected = servers.slice(configured.length)
+    const detected = servers.filter((server) => !configured.includes(server))
     if (detected.length) log("info", `detected ACP agents: ${detected.map((server) => server.id).join(", ")}`)
     for (const server of detected) log("debug", `detected ACP agent "${server.id}": ${[server.command].flat().join(" ")}`)
     const setupStartedAt = Date.now()

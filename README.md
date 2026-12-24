@@ -86,6 +86,9 @@ directory when the agent starts. On Windows an agent is found as `<name>.exe`, o
 because a `.cmd` shim cannot be spawned without a shell; the `node.exe` next to the shim is preferred, as the shim
 itself does. Installs that put the shim and the package elsewhere (pnpm, Bun, Volta) need a server entry.
 
+Because other programs are also named `grok`, that one is accepted only when its real path is under a `.grok` or
+`@xai-official/grok` directory; otherwise the search continues, and a custom location needs a server entry.
+
 Set `"autoDetect": true` to add detected agents next to configured servers (a configured id wins), or `false` to
 turn detection off. Command Code is not detected; configure it explicitly. Detection reads the `PATH` of the
 OpenCode service, not of the shell a client runs in, and runs when the plugin starts: after installing an agent
