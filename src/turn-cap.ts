@@ -23,7 +23,8 @@ export function reloadDrainBudget(
   pluginCap: number | undefined,
   servers: ReadonlyArray<{ promptTimeoutMs?: number; disabled?: boolean }>,
 ): number {
-  const enabled = servers.filter((server) => !server.disabled)
+  // The manager skips an empty list entry, so it must not stop setup here either.
+  const enabled = servers.filter((server) => server && !server.disabled)
   const caps = (enabled.length ? enabled : [{}]).map(
     (server) => effectiveTurnCap(pluginCap, server.promptTimeoutMs) ?? DEFAULT_TURN_CAP_MS,
   )
