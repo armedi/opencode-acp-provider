@@ -552,8 +552,9 @@ test("starts with an empty entry in servers and registers the others", async () 
     },
     session: { hook: async () => ({ dispose: async () => {} }) },
   } as unknown as Plugin.Context
-  const cleanup = await plugin.setup(ctx)
+  let cleanup: Awaited<ReturnType<typeof plugin.setup>>
   try {
+    cleanup = await plugin.setup(ctx)
     const deadline = performance.now() + 5_000
     while (models().length < 2 && performance.now() < deadline) await delay(10)
     expect(models()).toEqual(["fake::fast", "fake::slow"])
