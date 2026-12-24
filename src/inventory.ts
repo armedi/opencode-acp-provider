@@ -33,6 +33,20 @@ interface Storage {
  * so the cache is shared across locations. The location is deliberately absent:
  * a worktree resolves its agent exactly like its parent checkout.
  */
+/**
+ * Patterns for the cache key. A malformed value is reported by discovery; it gets a key of its own here so it
+ * never picks up the inventory cached without exclusions.
+ */
+function excludeKey(value: unknown) {
+  if (value === undefined) return {}
+  if (typeof value === "string") return value ? { excludeModels: [value] } : {}
+  if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+    const patterns = value.filter(Boolean)
+    return patterns.length ? { excludeModels: patterns } : {}
+  }
+  return { excludeModels: { invalid: JSON.stringify(value) ?? String(value) } }
+}
+
 function cacheInput(config: AcpServerConfig) {
   return {
     command: Array.isArray(config.command) ? config.command : [config.command],
@@ -40,6 +54,8 @@ function cacheInput(config: AcpServerConfig) {
     ...(config.meta ? { meta: config.meta } : {}),
     ...(config.setup?.trim() ? { setup: config.setup.trim() } : {}),
     models: config.models ?? null,
+    // Only when set, so configurations without it keep their cached inventory.
+    ...excludeKey(config.excludeModels),
   }
 }
 

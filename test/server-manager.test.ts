@@ -1175,3 +1175,42 @@ test("interrupts an attached unsolicited continuation and notifies the agent", a
     await instance.stop()
   }
 })
+
+test("excludeModels hides matching models, and excluding all of them is reported", async () => {
+  const dir = await cwd()
+  const partial = new AcpServerManager({
+    servers: [{ id: "fake", command: [process.execPath, agent], excludeModels: ["s*"] }],
+    defaultCwd: dir,
+    agents: agentPool(),
+  })
+  try {
+    await partial.initialize()
+    expect(partial.get("fake")?.models.map((model) => model.id)).toEqual(["fast"])
+  } finally {
+    await partial.stop()
+  }
+  const none = new AcpServerManager({
+    servers: [{ id: "fake", command: [process.execPath, agent], excludeModels: ["*"] }],
+    defaultCwd: dir,
+    agents: agentPool(),
+  })
+  try {
+    await none.initialize()
+    expect(none.get("fake")?.error).toContain('advertised no model left by "excludeModels" (*)')
+  } finally {
+    await none.stop()
+  }
+
+  // A single string is one pattern, and the report still names it.
+  const single = new AcpServerManager({
+    servers: [{ id: "fake", command: [process.execPath, agent], excludeModels: "*" }],
+    defaultCwd: dir,
+    agents: agentPool(),
+  })
+  try {
+    await single.initialize()
+    expect(single.get("fake")?.error).toContain('advertised no model left by "excludeModels" (*)')
+  } finally {
+    await single.stop()
+  }
+})
