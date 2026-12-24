@@ -527,8 +527,8 @@ test.skipIf(process.platform === "win32")(
   "with no servers configured, registers the agents found on PATH and keeps one that fails from blocking another",
   async () => {
     const directory = await mkdtemp(join(tmpdir(), "acp-detect-"))
-    const bin = join(directory, ".grok", "bin")
-    await mkdir(bin, { recursive: true })
+    const bin = join(directory, "bin")
+    await mkdir(bin)
     await writeFile(join(bin, "grok"), `#!/bin/sh\nexec "${process.execPath}" "${agent}" "$@"\n`, { mode: 0o755 })
     // Leaves a marker before failing, so the test can tell it was detected and started.
     const agyStarted = join(directory, "agy-started")

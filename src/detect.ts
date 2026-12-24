@@ -21,8 +21,8 @@ interface KnownAgent {
   args: string[]
   /** npm package that provides `bin`, so a Windows `.cmd` shim can be run as `node <entry>`. */
   npm?: string
-  /** Where the real executable must live (with `/` separators), for a name other programs use too. */
-  installedIn?: RegExp
+  /** Real path of an unrelated program that shares the name. */
+  unrelated?: string
 }
 
 /**
@@ -39,8 +39,8 @@ const KNOWN_AGENTS: KnownAgent[] = [
     bin: "grok",
     args: ["agent", "stdio"],
     npm: "@xai-official/grok",
-    // Debian packages an unrelated log parser as /usr/bin/grok.
-    installedIn: /\/(?:\.grok|@xai-official\/grok[^/]*)\//,
+    // Linux distributions package a log parser under this name. Grok Build installs elsewhere.
+    unrelated: "/usr/bin/grok",
   },
 ]
 
@@ -105,10 +105,6 @@ function inDir(env: DetectEnv, dir: string, ...parts: string[]) {
   return `${trimmed}${separator}${path.join(...parts)}`
 }
 
-function isInstalledIn(env: DetectEnv, agent: KnownAgent, executable: string) {
-  return !agent.installedIn || agent.installedIn.test(env.realPath(executable).replaceAll("\\", "/"))
-}
-
 /**
  * The launch for `agent` from the first PATH directory that provides it: the executable itself, or on Windows an
  * npm `.cmd` shim, which cannot be spawned without a shell, run as `node <entry>` the way the shim would, preferring
@@ -118,7 +114,7 @@ function findAgent(env: DetectEnv, agent: KnownAgent, dirs: string[]) {
   const node = () => dirs.map((dir) => inDir(env, dir, "node.exe")).find(env.isExecutable)
   for (const dir of dirs) {
     const executable = inDir(env, dir, env.platform === "win32" ? `${agent.bin}.exe` : agent.bin)
-    if (env.isExecutable(executable) && isInstalledIn(env, agent, executable)) return [executable]
+    if (env.isExecutable(executable) && env.realPath(executable) !== agent.unrelated) return [executable]
     if (env.platform !== "win32" || !agent.npm || !env.isExecutable(inDir(env, dir, `${agent.bin}.cmd`))) continue
     const packageParts = ["node_modules", ...agent.npm.split("/")]
     const manifest = env.readJson(inDir(env, dir, ...packageParts, "package.json")) as { bin?: unknown } | undefined

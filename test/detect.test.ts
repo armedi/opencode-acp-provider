@@ -103,21 +103,27 @@ test("on Windows skips an npm adapter when no node.exe can run it", () => {
   }))).toEqual([])
 })
 
-test("passes over an unrelated grok and finds Grok Build later on PATH", () => {
-  const found = detectAgents(env("linux", "/usr/bin:/home/me/.local/bin", ["/usr/bin/grok", "/home/me/.local/bin/grok"], {}, {
-    "/home/me/.local/bin/grok": "/home/me/.grok/downloads/grok-1.0.116-linux-x86_64",
-  }))
-  expect(found.map((server) => server.command)).toEqual([["/home/me/.local/bin/grok", "agent", "stdio"]])
-  expect(detectAgents(env("linux", "/usr/bin", ["/usr/bin/grok"]))).toEqual([])
+test("passes over a distribution's unrelated grok and finds Grok Build later on PATH", () => {
+  const files = ["/bin/grok", "/usr/bin/grok", "/home/me/.local/bin/grok"]
+  const links = { "/bin/grok": "/usr/bin/grok", "/home/me/.local/bin/grok": "/home/me/.grok/downloads/grok-1.0.116-linux-x86_64" }
+  const commands = (path: string) => detectAgents(env("linux", path, files, {}, links)).map((server) => server.command)
+  expect(commands("/bin:/usr/bin:/home/me/.local/bin")).toEqual([["/home/me/.local/bin/grok", "agent", "stdio"]])
+  expect(commands("/bin:/usr/bin")).toEqual([])
 })
 
-test("recognizes Grok Build from its npm package and its Windows installer", () => {
-  const linked = detectAgents(env("linux", "/usr/local/bin", ["/usr/local/bin/grok"], {}, {
-    "/usr/local/bin/grok": "/usr/local/lib/node_modules/@xai-official/grok/bin/grok-native",
-  }))
-  expect(linked.map((server) => server.id)).toEqual(["grok"])
-  const native = win32.join("C:\\Users\\me", ".grok", "bin", "grok.exe")
-  expect(detectAgents(env("win32", win32.dirname(native), [native]))[0]?.command).toEqual([native, "agent", "stdio"])
+test("finds Grok Build wherever its installers put it", () => {
+  for (const [bin, real] of [
+    ["/opt/homebrew/bin", "/opt/homebrew/Caskroom/grok-build/1.0.116/grok"],
+    ["/usr/local/bin", "/usr/local/lib/node_modules/@xai-official/grok/bin/grok-native"],
+    ["/opt/tools/grok/bin", "/opt/tools/grok/bin/grok"],
+    ["/usr/bin", "/opt/grok/grok"],
+  ] as const) {
+    const executable = `${bin}/grok`
+    expect(detectAgents(env("linux", bin, [executable], {}, { [executable]: real }))[0]?.command).toEqual([executable, "agent", "stdio"])
+  }
+  const winget = "C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Links"
+  expect(detectAgents(env("win32", winget, [win32.join(winget, "grok.exe")]))[0]?.command)
+    .toEqual([win32.join(winget, "grok.exe"), "agent", "stdio"])
 })
 
 test("on Windows runs the npm install of Grok Build with node", () => {
