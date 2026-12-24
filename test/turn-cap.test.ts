@@ -18,11 +18,6 @@ test("a reload drains for the longest turn any enabled server may run", () => {
   expect(reloadDrainBudget(undefined, [{ promptTimeoutMs: 60_000 }, {}])).toBe(DEFAULT_TURN_CAP_MS)
   expect(reloadDrainBudget(undefined, [{ promptTimeoutMs: 7_200_000 }, {}])).toBe(7_200_000)
   expect(reloadDrainBudget(3_600_000, [{ promptTimeoutMs: 60_000 }, {}])).toBe(3_600_000)
-  // A disabled server's cap does not count.
-  expect(reloadDrainBudget(undefined, [{ promptTimeoutMs: 7_200_000, disabled: true }, { promptTimeoutMs: 60_000 }])).toBe(60_000)
-  // An empty entry in the configured list is skipped, as the manager does.
-  expect(reloadDrainBudget(undefined, [{ promptTimeoutMs: 7_200_000 }, null as never])).toBe(7_200_000)
-  expect(reloadDrainBudget(undefined, [null as never])).toBe(DEFAULT_TURN_CAP_MS)
   // An uncapped turn gets the default budget rather than an instant drain or none at all.
   expect(reloadDrainBudget(0, [{}])).toBe(DEFAULT_TURN_CAP_MS)
   expect(reloadDrainBudget(undefined, [{ promptTimeoutMs: 0 }, { promptTimeoutMs: 60_000 }])).toBe(DEFAULT_TURN_CAP_MS)

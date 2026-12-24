@@ -182,7 +182,7 @@ export default Plugin.define({
     let skills: Awaited<ReturnType<typeof createSkillMirror>> | undefined
     const skillFilter = Array.isArray(options.skills) ? options.skills : undefined
     const skillsEnabled = options.skills !== false && skillFilter?.length !== 0
-    if (skillsEnabled && servers.some((server) => server.skills !== false)) {
+    if (skillsEnabled && servers.some((server) => server && server.skills !== false)) {
       try {
         // Kept even when empty: OpenCode discovers skills in the background,
         // and the mirror picks them up on `skill.updated`.
@@ -508,7 +508,7 @@ export default Plugin.define({
         debugEnabled,
         log,
         // A turn can run for as long as an ACP prompt is allowed to.
-        drainTimeoutMs: reloadDrainBudget(options.promptTimeoutMs, servers),
+        drainTimeoutMs: reloadDrainBudget(options.promptTimeoutMs, manager.list.map((state) => state.config)),
       })
     } catch (error) {
       await manager.stop().catch(() => {})
