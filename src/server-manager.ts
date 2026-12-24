@@ -16,6 +16,7 @@ import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
 import { runSetup } from "./setup.ts"
+import { effectiveTurnCap } from "./turn-cap.ts"
 import {
   isUnsolicitedActivity,
   unsolicitedSummary,
@@ -66,6 +67,8 @@ export interface AcpServerConfig {
   meta?: Record<string, unknown>
   /** Auto-approve ACP permission requests. Defaults to true. */
   autoApprove?: boolean
+  /** How long one ACP turn of this agent may run, overriding the plugin's `promptTimeoutMs`. */
+  promptTimeoutMs?: number
   /** Expose OpenCode's skills through the agent's native skill discovery. Defaults to true. */
   skills?: boolean
   /** Disable this server without removing its configuration. */
@@ -529,7 +532,7 @@ export class AcpServerManager {
       scope: this.ownsAgents ? config.id : undefined,
       autoApprove: config.autoApprove !== false,
       requestTimeoutMs: this.requestTimeoutMs,
-      promptTimeoutMs: this.promptTimeoutMs,
+      promptTimeoutMs: effectiveTurnCap(this.promptTimeoutMs, config.promptTimeoutMs),
       allowPathsOutsideCwd: this.allowPathsOutsideCwd,
       maxFileBytes: this.maxFileBytes,
     }
@@ -1451,11 +1454,13 @@ export class AcpServerManager {
     const turnTools = new Map<string, TurnToolRecord>()
     const mapped = this.trackAndRemapUpdate(pooled, update, turnTools)
     const { description, text: summaryText } = unsolicitedSummary(mapped, background, agentName(state.config))
+    const turnCap = effectiveTurnCap(this.promptTimeoutMs, state.config.promptTimeoutMs)
     const turn = new UnsolicitedTurn({
       description,
       text: summaryText,
       timing: {
-        maxTurnMs: this.promptTimeoutMs,
+        // Only when set: an explicit undefined would replace UnsolicitedTurn's own default with no cap.
+        ...(turnCap !== undefined ? { maxTurnMs: turnCap } : {}),
         // Codex reports a background command's end but never answers it on
         // its own, so a long wait for its reply only keeps the session busy.
         ...(pooled.client.agentName === CODEX_AGENT ? { awaitingResponseMs: NO_REPLY_AWAIT_MS } : {}),

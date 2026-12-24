@@ -521,3 +521,45 @@ test.each(backgroundScenarios)(
   },
   10_000,
 )
+
+test("starts with an empty entry in servers and registers the others", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "acp-plugin-"))
+  const transforms = new Set<ProviderTransform>()
+  const models = () => {
+    const ids: string[] = []
+    const editor = {
+      add: (provider: Parameters<Parameters<ProviderTransform>[0]["add"]>[0]) => {
+        ids.push(...provider.models.map((model) => model.modelID))
+      },
+    } as Parameters<ProviderTransform>[0]
+    for (const transform of transforms) transform(editor)
+    return ids.sort()
+  }
+  const ctx = {
+    location: { directory },
+    options: {
+      mcp: false,
+      commands: false,
+      logLevel: "error",
+      servers: [null, { id: "fake", command: [process.execPath, agent] }],
+    },
+    provider: {
+      async transform(transform: ProviderTransform) {
+        transforms.add(transform)
+        return { dispose: async () => void transforms.delete(transform) }
+      },
+      async reload() {},
+    },
+    session: { hook: async () => ({ dispose: async () => {} }) },
+  } as unknown as Plugin.Context
+  let cleanup: Awaited<ReturnType<typeof plugin.setup>>
+  try {
+    cleanup = await plugin.setup(ctx)
+    const deadline = performance.now() + 5_000
+    while (models().length < 2 && performance.now() < deadline) await delay(10)
+    expect(models()).toEqual(["fake::fast", "fake::slow"])
+  } finally {
+    await cleanup?.()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 10_000)
