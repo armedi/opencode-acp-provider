@@ -706,6 +706,8 @@ export class AcpClient {
       owner?: object
       /** Called when this session's command list is advertised, including one that arrived before registration. */
       onCommands?: (commands: AcpCommand[]) => void
+      /** Called with the models the session offers, before `model` is selected and so even when that fails. */
+      onModels?: (models: Array<{ id: string; name: string; description?: string }>) => void
       /** Persistent listener for updates emitted when no `prompt()` turn is active. */
       onUnsolicitedUpdate?: (update: SessionUpdate) => void
       /** Fallback permission handler for unsolicited tool calls when `autoApprove` is false. */
@@ -748,6 +750,7 @@ export class AcpClient {
     if (advertised) options.onCommands?.(advertised)
 
     try {
+      options.onModels?.(models)
       if (options.model && !modelOption) throw new AcpError("Agent does not expose an ACP model selector", -32602)
       if (options.model && modelOption && options.model !== modelOption.currentValue) {
         await this.setModel(sessionId, options.model, modelOption.id ?? "model")

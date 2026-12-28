@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { effortLevels, inventoryKey, parseInventory, readInventory, writeInventory } from "../src/inventory.ts"
+import { effortLevels, inventoryKey, parseInventory, readInventory, writeInventory, writeLocalInventory } from "../src/inventory.ts"
 import type { AcpServerConfig } from "../src/server-manager.ts"
 
 function storage(initial: Record<string, unknown> = {}) {
@@ -57,6 +57,21 @@ test("round-trips an inventory and treats unreadable storage as a miss", async (
   }
   expect(await readInventory(failing, server)).toBeUndefined()
   await expect(writeInventory(failing, server, { models: [{ id: "fast", name: "Fast" }], efforts: [] })).rejects.toThrow()
+})
+
+test("keeps a directory's own models out of the shared entry", async () => {
+  const store = storage()
+  const shared = { models: [{ id: "fast", name: "Fast" }], efforts: ["low"] }
+  const local = { models: [...shared.models, { id: "private", name: "Private" }], efforts: ["low"] }
+  await writeInventory(store, server, shared)
+  await writeLocalInventory(store, server, "/a", local)
+  expect(await readInventory(store, server, "/a")).toEqual(local)
+  expect(await readInventory(store, server, "/b")).toEqual(shared)
+
+  await writeLocalInventory(store, server, "/a", undefined)
+  expect(await readInventory(store, server, "/a")).toEqual(shared)
+  await writeLocalInventory(store, server, "/b", undefined)
+  expect(store.values.size).toBe(2)
 })
 
 test("never caches an empty inventory and drops the implicit default effort", async () => {

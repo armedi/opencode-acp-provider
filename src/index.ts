@@ -21,7 +21,7 @@ import { createBackgroundHold } from "./background-hold.ts"
 import { createSteering, type LocalService } from "./steering.ts"
 import { createSkillMirror } from "./skills.ts"
 import { createCommandBridge } from "./commands.ts"
-import { effortLevels, readInventory, writeInventory, type AcpInventory } from "./inventory.ts"
+import { effortLevels, readInventory, writeInventory, writeLocalInventory, type AcpInventory } from "./inventory.ts"
 import { debugLog } from "./debug.ts"
 import { agentName, errorMessage } from "./util.ts"
 
@@ -445,7 +445,9 @@ export default Plugin.define({
       const inventory = inventories.get(state.config.id)
       if (!inventory) return
       try {
-        await writeInventory(ctx.storage, state.config, inventory)
+        const local = state.models.length > state.sharedModels.length
+        await writeInventory(ctx.storage, state.config, { ...inventory, models: state.sharedModels })
+        await writeLocalInventory(ctx.storage, state.config, manager.directoryFor(state.config), local ? inventory : undefined)
       } catch (error) {
         log(
           "debug",
@@ -550,7 +552,7 @@ export default Plugin.define({
       // list when it lands.
       await Promise.all(
         manager.list.map(async (state) => {
-          const inventory = await readInventory(ctx.storage, state.config)
+          const inventory = await readInventory(ctx.storage, state.config, manager.directoryFor(state.config))
           if (inventory) inventories.set(state.config.id, inventory)
         }),
       )

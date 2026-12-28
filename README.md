@@ -309,9 +309,12 @@ releases an agent it keeps running for 60 s, so a reload reuses it. During a rel
 that the old plugin instance is still running is handed to the new one when its turn ends. Set
 `"share": false` for an agent that serves one directory per process.
 
-Model discovery runs once per agent configuration per OpenCode service process. Per-model
-variants are learned on first selection and shared across locations and plugin reloads.
-Restarting the service refreshes discovery. Slash commands are still discovered per location.
+Discovered models and the per-model variants learned on first selection are shared across locations
+and plugin reloads. Models that an agent starts to offer later, for example after you log in again,
+are added when a location loads or starts a new ACP session. They, and the variants learned for them,
+are shared only within the same session directory. With `"commands": false`, only a new ACP session
+adds them. Models that an agent stops offering can stay listed until the service restarts.
+Slash commands are discovered per location.
 
 ## Server options
 

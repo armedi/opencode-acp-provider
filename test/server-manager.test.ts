@@ -833,6 +833,97 @@ test("shares agent discovery and learned variants across locations and reloads",
   }
 })
 
+/** An agent whose model list the test can change while the process keeps running. */
+async function changingModels() {
+  const file = join(await cwd(), "models.json")
+  const offer = (...ids: string[]) => writeFile(file, JSON.stringify(ids.map((value) => ({ value, name: value }))))
+  await offer("fast", "slow")
+  return { agentArgs: ["--models-file", file, "--effortless-model", "slow"], offer }
+}
+
+const modelIds = (instance: AcpServerManager) => instance.get("fake")?.models.map((model) => model.id)
+
+test("a loading location adds newly offered models for itself only", async () => {
+  const { agentArgs, offer } = await changingModels()
+  const shared = agentPool()
+  const directory = await cwd()
+  const first = manager({ defaultCwd: await cwd(), agentArgs, agents: shared })
+  const second = manager({ defaultCwd: directory, agentArgs, agents: shared })
+  const reloaded = manager({ defaultCwd: directory, agentArgs, agents: shared, discoverCommands: false })
+  const third = manager({ defaultCwd: await cwd(), agentArgs, agents: shared })
+  try {
+    await first.instance.initialize()
+    await first.instance.run({ server: "fake", model: "slow", prompt: "hi", key: "k1" })
+    await offer("fast", "slow", "older")
+    await second.instance.initialize()
+    expect(modelIds(second.instance)).toEqual(["fast", "slow", "older"])
+    // An agent may offer different models per directory.
+    expect(modelIds(first.instance)).toEqual(["fast", "slow"])
+    expect(second.instance.get("fake")?.sharedModels.map((model) => model.id)).toEqual(["fast", "slow"])
+    expect(second.instance.get("fake")?.models.find((model) => model.id === "slow")?.efforts).toEqual([])
+
+    // A short answer hides nothing: sessions may be using the missing models.
+    await offer("fast")
+    await third.instance.initialize()
+    expect(modelIds(third.instance)).toEqual(["fast", "slow"])
+    await second.instance.run({ server: "fake", prompt: "short answer", key: "k1" })
+    expect(modelIds(second.instance)).toEqual(["fast", "slow", "older"])
+    await second.instance.stop()
+    await reloaded.instance.initialize()
+    expect(modelIds(reloaded.instance)).toEqual(["fast", "slow", "older"])
+  } finally {
+    await Promise.all([first, second, third, reloaded].map(({ instance }) => instance.stop()))
+  }
+})
+
+test("a new conversation session adds newly offered models", async () => {
+  const { agentArgs, offer } = await changingModels()
+  agentArgs[agentArgs.indexOf("slow")] = "older"
+  const { instance } = manager({ defaultCwd: await cwd(), agentArgs, discoverCommands: false })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "hi", key: "k1" })
+    await offer("fast", "slow", "older")
+    await instance.run({ server: "fake", prompt: "same session", key: "k1" })
+    expect(modelIds(instance)).toEqual(["fast", "slow"])
+    await instance.run({ server: "fake", prompt: "new session", key: "k2" })
+    expect(modelIds(instance)).toEqual(["fast", "slow", "older"])
+    expect((await instance.run({ server: "fake", model: "older", prompt: "pick it", key: "k3" })).text).toBe("got:pick it")
+    await instance.run({ server: "fake", model: "older", effort: "high", prompt: "learned", key: "k3" })
+    expect(instance.get("fake")?.models.find((model) => model.id === "older")?.efforts).toEqual([])
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("a rejected model still publishes what the agent offers now", async () => {
+  const { agentArgs, offer } = await changingModels()
+  const { instance } = manager({ defaultCwd: await cwd(), agentArgs, discoverCommands: false })
+  try {
+    await instance.initialize()
+    await offer("fast", "newer")
+    await expect(instance.run({ server: "fake", model: "slow", prompt: "hi", key: "k1" })).rejects.toThrow("unknown model: slow")
+    expect(modelIds(instance)).toEqual(["fast", "slow", "newer"])
+    expect((await instance.run({ server: "fake", model: "newer", prompt: "retry", key: "k1" })).text).toBe("got:retry")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("a server whose configuration is rejected shows no models", async () => {
+  const instance = new AcpServerManager({
+    servers: [{ id: "fake", command: [process.execPath, agent, "--no-model-selector"], model: "slow" }],
+    defaultCwd: await cwd(),
+  })
+  try {
+    await instance.initialize()
+    expect(instance.get("fake")?.error).toContain("does not expose an ACP model selector")
+    expect(modelIds(instance)).toEqual([])
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("keeps command lists per manager", async () => {
   const dirOne = await cwd()
   const dirTwo = await cwd()

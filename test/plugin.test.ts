@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -521,3 +521,84 @@ test.each(backgroundScenarios)(
   },
   10_000,
 )
+
+test("a directory keeps its later models across a reload without passing them on", async () => {
+  const root = await mkdtemp(join(tmpdir(), "acp-plugin-"))
+  const modelsFile = join(root, "models.json")
+  const rpcLog = join(root, "rpc.jsonl")
+  const offer = (...ids: string[]) => writeFile(modelsFile, JSON.stringify(ids.map((value) => ({ value, name: value }))))
+  const closed = async () => (await readFile(rpcLog, "utf8").catch(() => "")).split('"session/close"').length - 1
+  const config = { id: "later", command: [process.execPath, agent, "--models-file", modelsFile, "--rpc-log", rpcLog] }
+  const values = new Map<string, unknown>()
+  const registration = { dispose: async () => {} }
+  let sessions = 0
+
+  /** Load the plugin in a directory. `cached` is what it registers before the agent answers, `models` after. */
+  const load = async (name: string) => {
+    const directory = join(root, name)
+    await mkdir(directory, { recursive: true })
+    const transforms = new Set<ProviderTransform>()
+    const registered = () => {
+      const models: string[] = []
+      const editor = {
+        add: (provider: Parameters<Parameters<ProviderTransform>[0]["add"]>[0]) => {
+          models.push(...provider.models.map((model) => String(model.modelID).replace("later::", "")))
+        },
+      } as Parameters<ProviderTransform>[0]
+      for (const transform of transforms) transform(editor)
+      return models
+    }
+    const seen: string[][] = []
+    const ctx = {
+      location: { directory },
+      options: { skills: false, mcp: false, logLevel: "error", servers: [config] },
+      provider: {
+        async transform(transform: ProviderTransform) {
+          transforms.add(transform)
+          seen.push(registered())
+          return { dispose: async () => void transforms.delete(transform) }
+        },
+        async reload() {},
+      },
+      session: { hook: async () => registration },
+      storage: {
+        get: async (key: string) => values.get(key),
+        set: async (key: string, value: unknown) => void values.set(key, value),
+      },
+    } as unknown as Plugin.Context
+    const cleanup = await plugin.setup(ctx)
+    // Each load opens and closes one session; the models are published right after.
+    sessions++
+    const deadline = performance.now() + 5_000
+    while ((await closed()) < sessions && performance.now() < deadline) await delay(10)
+    await delay(100)
+    return { cached: seen[0], models: registered(), cleanup }
+  }
+
+  const cleanups: Array<Awaited<ReturnType<typeof load>>["cleanup"]> = []
+  try {
+    await offer("fast")
+    const first = await load("a")
+    cleanups.push(first.cleanup)
+    expect(first.models).toEqual(["fast"])
+
+    await offer("fast", "private")
+    const second = await load("b")
+    expect(second.models).toEqual(["fast", "private"])
+    await second.cleanup?.()
+
+    await offer("fast")
+    const other = await load("c")
+    cleanups.push(other.cleanup)
+    expect(other.cached).toEqual(["fast"])
+    expect(other.models).toEqual(["fast"])
+
+    const reloaded = await load("b")
+    cleanups.push(reloaded.cleanup)
+    expect(reloaded.cached).toEqual(["fast", "private"])
+    expect(reloaded.models).toEqual(["fast", "private"])
+  } finally {
+    for (const cleanup of cleanups) await cleanup?.()
+    await rm(root, { recursive: true, force: true })
+  }
+}, 20_000)
