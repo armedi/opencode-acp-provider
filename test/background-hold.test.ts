@@ -108,3 +108,21 @@ test("releases at the hold cap", async () => {
     hold.dispose()
   }
 })
+
+test("reports a stopped session even when nothing holds it", async () => {
+  const stream = events()
+  const stopped = Promise.withResolvers<string>()
+  const hold = createBackgroundHold({
+    pending: () => [],
+    owns: async () => true,
+    subscribe: (signal) => stream.subscribe(signal),
+    onInterrupted: stopped.resolve,
+  })
+  try {
+    stream.emit({ type: "session.inbox.enqueued", data: { sessionID: "ses_b" } })
+    stream.emit({ type: "session.execution.interrupted", data: { sessionID: "ses_a" } })
+    expect(await stopped.promise).toBe("ses_a")
+  } finally {
+    hold.dispose()
+  }
+})

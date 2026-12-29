@@ -343,7 +343,7 @@ export async function createShim(options: ShimOptions) {
         for (const state of acpTools.values()) {
           if (state.done || state.hidden) continue
           if (structuredTools) {
-            const note = state.name === "shell" ? "Running in background." : "Still running in background."
+            const note = result.released ? "Still running." : state.name === "shell" ? "Running in background." : "Still running in background."
             const output = state.output ? `${state.output}\n${note}` : note
             writeChunk({
               _acp_tool: {

@@ -19,7 +19,7 @@ export interface SteeringPrompt {
 }
 
 export interface SteeringOptions {
-  manager: Pick<AcpServerManager, "interrupt" | "running">
+  manager: Pick<AcpServerManager, "steer" | "running">
   localService: () => Promise<LocalService | undefined>
   directory: string
   log: LogFn
@@ -49,8 +49,8 @@ async function sessionRunning(service: LocalService, directory: string, sessionI
 
 /**
  * Admission runs before OpenCode durably queues the prompt. Do not send its
- * contents from here: OpenCode must be the only owner of delivery. Interrupt
- * the current ACP turn so OpenCode can deliver the intact message next.
+ * contents from here: OpenCode must be the only owner of delivery. End the
+ * current step so OpenCode can deliver the intact message next.
  */
 export function createSteering(options: SteeringOptions) {
   return async function steer(event: SteeringPrompt): Promise<void> {
@@ -76,7 +76,7 @@ export function createSteering(options: SteeringOptions) {
           await sleep(delay)
         }
       }
-      options.manager.interrupt(sessionID)
+      options.manager.steer(sessionID)
     } catch (error) {
       // A failed lookup must never prevent the host from admitting the prompt.
       options.log("debug", `ACP steering skipped: ${errorMessage(error)}`)

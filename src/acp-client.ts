@@ -93,6 +93,8 @@ interface AgentHandshake {
     [key: string]: unknown
   }
   authMethods: unknown
+  /** The agent takes a message into its running turn through `_session/steering`. */
+  steering: boolean
 }
 
 /**
@@ -239,6 +241,8 @@ function sessionParams(options: { mcpServers?: AcpMcpServer[]; additionalDirecto
 export class AcpError extends Error {
   code: number
   data: unknown
+  /** The agent answered the request with this error, as opposed to a timeout, cancel, or exit. */
+  fromAgent = false
   constructor(message: string, code = -32000, data?: unknown) {
     super(message)
     this.name = "AcpError"
@@ -379,6 +383,7 @@ export class AcpClient {
         agentInfo: result?.agentInfo,
         agentCapabilities: result?.agentCapabilities ?? {},
         authMethods: result?.authMethods ?? [],
+        steering: result?._meta?.steering?.supported === true || result?.agentCapabilities?._meta?.steering?.supported === true,
       }
       this.log("debug", `initialized ACP agent ${JSON.stringify(this.handshake.agentInfo ?? {})}`)
       return this.handshake
@@ -470,7 +475,9 @@ export class AcpClient {
     if (!pending) return
     this.pending.delete(message.id)
     if (message.error) {
-      pending.reject(new AcpError(message.error.message, message.error.code, message.error.data))
+      const error = new AcpError(message.error.message, message.error.code, message.error.data)
+      error.fromAgent = true
+      pending.reject(error)
     } else {
       pending.resolve(message.result ?? {})
     }
@@ -1008,6 +1015,37 @@ export class AcpClient {
         current.requestPermission = undefined
       }
     }
+  }
+
+  get canSteer() {
+    return this.handshake?.steering === true
+  }
+
+  /**
+   * Hand a message to the turn the agent is running. False when the agent said it did not take it, so the caller
+   * still has to send it as a prompt; any other failure leaves open whether it did. Aborting only stops the wait.
+   */
+  async steer(
+    sessionId: string,
+    prompt: string | ContentBlock[],
+    owner?: object,
+    wait: { timeout?: number; signal?: AbortSignal } = {},
+  ): Promise<boolean> {
+    const session = this.sessions.get(sessionId)
+    if (!session || !this.matchesOwner(session, owner)) return false
+    const result = await this.request(
+      "_session/steering",
+      {
+        sessionId,
+        prompt: typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt,
+        // Without this the agent starts a turn of its own, which no request reports the end of.
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      },
+      { ...wait, abortGraceMs: 0 },
+    )
+    if (result?.outcome === "injected") return true
+    if (result?.outcome === "promptRequired" || result?.outcome === "failed") return false
+    throw new AcpError(`ACP agent answered a steered message with "${String(result?.outcome)}"`)
   }
 
   /** Ask the agent to end the running turn; `session/prompt` then resolves with `cancelled`. */

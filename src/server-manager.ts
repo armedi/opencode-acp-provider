@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path"
 import {
   ACP_REQUEST_CANCELLED,
   AcpClient,
+  type AcpError,
   isAcpError,
   type AcpCommand,
   type AcpMcpServer,
@@ -17,6 +18,7 @@ import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
 import { textOf } from "./prompt.ts"
 import { runSetup } from "./setup.ts"
+import { LiveTurn } from "./live-turn.ts"
 import {
   isUnsolicitedActivity,
   unsolicitedSummary,
@@ -24,7 +26,7 @@ import {
   type BackgroundToolRecord,
   type UnsolicitedTimingOptions,
 } from "./unsolicited.ts"
-import { agentName, errorMessage } from "./util.ts"
+import { agentName, errorMessage, sleep } from "./util.ts"
 import {
   catchUpPrompt,
   advanceCursor,
@@ -33,6 +35,9 @@ import {
   rebuildPrompt,
   UNTOLD,
   syncLimits,
+  uncertainCursor,
+  uncertainPrompt,
+  unseenTurn,
   type ConversationStore,
   type HistoryCursor,
   type HistoryMessage,
@@ -164,6 +169,20 @@ export interface AcpSessionStore {
   delete(key: string): Promise<void>
 }
 
+/** Count a question the user has not answered yet, so a steer does not take its step away. */
+/** How long an agent may take to say whether it took a steered message, and once the turn it was for is over. */
+const STEER_ANSWER_MS = 30_000
+const STEER_ANSWER_GRACE_MS = 2_000
+
+async function whileAsking<T>(live: { asking: number }, ask: () => Promise<T>): Promise<T> {
+  live.asking += 1
+  try {
+    return await ask()
+  } finally {
+    live.asking -= 1
+  }
+}
+
 function isCommand(prompt: string, commands: readonly AcpCommand[] | undefined) {
   const name = /^\/(\S+)/.exec(prompt)?.[1]
   return name !== undefined && commands?.some((command) => command.name === name) === true
@@ -203,6 +222,8 @@ interface PooledSession {
   cursor?: HistoryCursor
   /** The session replaced one that held reverted messages, so its first prompt replays the conversation. */
   replay?: boolean
+  /** The agent no longer knows the session, so the next prompt needs a new one. */
+  forgotten?: boolean
   mcpServers?: AcpMcpServer[]
   cwd: string
   queue: Promise<unknown>
@@ -222,6 +243,14 @@ interface PooledSession {
    * whether one still runs.
    */
   backgroundProcesses: Map<string, number>
+  /** The prompt the agent is working on, or what it left unread, which a steer hands from one OpenCode step to the next. */
+  live?: {
+    turn: LiveTurn
+    tools: Map<string, TurnToolRecord>
+    asking: number
+    /** Tools that were running when a step was released, tracked as background tools from then on. */
+    handedOver: Set<string>
+  }
   /** Autonomous post-turn continuation currently streaming for this session, if any. */
   activeUnsolicited?: UnsolicitedTurn
   activeUnsolicitedTools?: Map<string, TurnToolRecord>
@@ -259,6 +288,8 @@ export interface AcpUnsolicitedTurnInfo {
 }
 
 interface AcpRunResult {
+  /** The step ended for a steered message; the agent works on. */
+  released?: boolean
   stopReason: string
   text: string
 }
@@ -329,6 +360,7 @@ export class AcpServerManager {
   private onCommands?: (server: string) => void
   private onModels?: (server: string) => void
   private onUnsolicited?: (turn: AcpUnsolicitedTurnInfo) => void
+  private steerAnswerMs: number
   private unsolicitedTiming?: UnsolicitedTimingOptions
   private discoverCommands: boolean
   private catalogs = new Map<string, { catalog: AcpCatalog; onModels: () => void }>()
@@ -372,6 +404,8 @@ export class AcpServerManager {
     onModels?: (server: string) => void
     /** Called when an idle pooled session emits unsolicited post-turn agent activity. */
     onUnsolicited?: (turn: AcpUnsolicitedTurnInfo) => void
+    /** How long to wait for the agent to say whether it took a steered message (primarily for testing). */
+    steerAnswerMs?: number
     /** Override idle timers for unsolicited turns (primarily for testing). */
     unsolicitedTiming?: UnsolicitedTimingOptions
     /**
@@ -402,6 +436,7 @@ export class AcpServerManager {
     this.discoverCommands = input.discoverCommands !== false
     this.onModels = input.onModels
     this.onUnsolicited = input.onUnsolicited
+    this.steerAnswerMs = input.steerAnswerMs ?? STEER_ANSWER_MS
     this.unsolicitedTiming = input.unsolicitedTiming
     this.agents = input.agents ?? new AgentPool()
     this.ownsAgents = input.agents === undefined
@@ -485,6 +520,7 @@ export class AcpServerManager {
         ...(typeof value.checkpoint === "string" ? { checkpoint: value.checkpoint } : {}),
         ...(Array.isArray(value.since) ? { since: value.since.filter((id: unknown) => typeof id === "string") } : {}),
         ...(value.replied === true ? { replied: true } : {}),
+        ...(Array.isArray(value.uncertain) ? { uncertain: value.uncertain.filter((id: unknown) => typeof id === "string") } : {}),
       }
     } catch (error) {
       this.log("warn", `could not read how much an ACP session has seen: ${errorMessage(error)}`)
@@ -753,6 +789,7 @@ export class AcpServerManager {
     const oldSession = pooled.sessionId
     pooled.sessionId = session.sessionId
     pooled.history = "fresh"
+    pooled.forgotten = false
     const followed = pooled.cursor !== undefined
     pooled.cursor = undefined
     pooled.selection = selection
@@ -1061,6 +1098,10 @@ export class AcpServerManager {
       }
 
       const poolKey = this.poolKey(input.server, input.key, cwd)
+      // The steered message went to another agent, so nothing will read on from this one.
+      for (const other of this.pooledFor(undefined, input.key)) {
+        if (other !== this.pools.get(poolKey)) this.discardReleased(other)
+      }
       if (input.continuation) {
         const existing = this.pools.get(poolKey)
         const turn = existing && !existing.broken ? existing.pendingContinuations.get(input.continuation) : undefined
@@ -1269,13 +1310,19 @@ export class AcpServerManager {
       pooled.pending += 1
       const run = pooled.queue.then(async () => {
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
-        if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
+        if (input.signal?.aborted) {
+          this.discardReleased(pooled)
+          return { stopReason: "cancelled", text: "" }
+        }
         if (pooled.activeUnsolicited && !pooled.activeUnsolicited.attached) {
           pooled.activeUnsolicited.finish("end_turn")
         }
+        const joined = await this.joinLiveTurn(state, pooled, poolKey, input, { model, effort }, catalog, finishStarting)
+        if (joined && joined !== "ended") return joined.result
+        const { forgotten } = pooled
         let position: Awaited<ReturnType<AcpServerManager["followHistory"]>> | undefined
         // Read here: an earlier queued turn moves the cursor.
-        if (input.history && pooled.cursor && pooled.history === "retained") {
+        if (!forgotten && input.history && pooled.cursor && pooled.history === "retained") {
           position = await this.followHistory(pooled, pooled.cursor, input.history)
           this.assertLive()
           if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
@@ -1284,16 +1331,19 @@ export class AcpServerManager {
         if (position?.reverted) {
           this.log("debug", `messages ACP session ${pooled.sessionId} had seen were reverted; replaying in a fresh session`)
         }
-        await this.select(state, pooled, { model, effort }, poolKey, catalog, position?.reverted)
-        if (position?.reverted) pooled.replay = true
+        await this.select(state, pooled, { model, effort }, poolKey, catalog, forgotten || position?.reverted)
+        if (forgotten || position?.reverted) pooled.replay = true
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
         if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
+        const unseen = joined || pooled.cursor?.uncertain ? this.unseenPrompt(pooled, input) : undefined
         let prompt =
           typeof input.prompt === "string"
             ? input.prompt
-            : pooled.history === "retained" ? input.prompt.reused : input.prompt.fresh
+            : pooled.history === "retained" ? unseen ?? input.prompt.reused : input.prompt.fresh
         const fresh = pooled.history === "fresh"
         let missed = false
+        // A new session is told the whole conversation.
+        let settled = fresh
         if (typeof input.prompt !== "string" && input.history) {
           if (fresh) {
             if (pooled.replay) {
@@ -1305,11 +1355,16 @@ export class AcpServerManager {
                 ? command
                 : rebuildPrompt(compareHistory(input.history, UNTOLD).missed, input.prompt.reused, this.syncLimits)
             }
-          } else if (position?.missed.length) {
+          } else if (isCommand(prompt, state.commands)) {
             // An agent only recognizes a command at the start of the prompt, so what it missed waits a turn.
-            missed = isCommand(prompt, state.commands)
+            missed = Boolean(position?.missed.length)
+          } else {
+            if (pooled.cursor?.uncertain) {
+              prompt = uncertainPrompt(input.history, pooled.cursor, prompt)
+              settled = true
+            }
             const lead = pooled.cursor?.id === UNTOLD.id ? rebuildPrompt : catchUpPrompt
-            if (!missed) prompt = lead(position.missed, prompt, this.syncLimits)
+            if (position?.missed.length) prompt = lead(position.missed, prompt, this.syncLimits)
           }
         }
         const instructions = catalog?.instructions
@@ -1319,26 +1374,30 @@ export class AcpServerManager {
         finishStarting()
         pooled.history = "retained"
         const previousCursor = pooled.cursor
-        const cursor = input.history && advanceCursor(input.history, previousCursor ?? (missed ? UNTOLD : undefined), missed)
+        const cursor = input.history && advanceCursor(input.history, previousCursor ?? (missed ? UNTOLD : undefined), missed, settled)
         if (cursor) this.setCursor(poolKey, pooled, cursor)
         const turnTools = new Map<string, TurnToolRecord>()
+        const live = { turn: new LiveTurn(), tools: turnTools, asking: 0, handedOver: new Set<string>() }
+        pooled.live = live
+        // Held for the agent's turn, which can outlast this step.
+        pooled.pending += 1
         const turn = pooled.client
           .prompt(pooled.sessionId, prompt, {
             owner: this,
             onUpdate: (update) => {
-              const mapped = this.trackAndRemapUpdate(pooled, update, turnTools)
-              input.onUpdate?.(mapped)
+              live.turn.push(this.trackAndRemapUpdate(pooled, update, turnTools))
             },
-            signal: input.signal,
-            requestPermission: onPermission,
+            signal: live.turn.signal,
+            requestPermission: onPermission && ((request) => whileAsking(live, () => onPermission(request))),
           })
           .then((result) => {
             this.recordUnfinishedTools(pooled, turnTools, result.stopReason)
+            if (result.stopReason === "cancelled") this.forgetHandedOver(pooled, live)
             pooled.replay = false
-            if (cursor && result.stopReason !== "cancelled" && (result.text.trim() || turnTools.size)) this.markReplied(poolKey, pooled, cursor)
             return result
           })
           .catch((error: unknown) => {
+            this.forgetHandedOver(pooled, live)
             // The agent may not have kept a prompt it failed on, so the next turn tells it again.
             const cancelled = isAcpError(error) && error.code === ACP_REQUEST_CANCELLED
             if (cursor && !cancelled && pooled.cursor === cursor && (fresh || previousCursor)) {
@@ -1349,14 +1408,16 @@ export class AcpServerManager {
           })
           .finally(() => {
             pooled.active = Math.max(0, pooled.active - 1)
+            pooled.pending = Math.max(0, pooled.pending - 1)
           })
+        live.turn.start(turn)
         // `prompt` has already written the request, so the agent sees the cancel
         // after the prompt it belongs to.
         if (key && this.startCancels.delete(key)) {
           pooled.client.cancelTurn(pooled.sessionId, this)
           this.log("debug", `cancelled ACP session ${pooled.sessionId} for a steer that arrived while it was starting`)
         }
-        return turn
+        return this.readLiveTurn(poolKey, pooled, live, cursor, input)
       })
       pooled.queue = run.catch(() => {})
       void run.then(
@@ -1373,6 +1434,166 @@ export class AcpServerManager {
       finishStarting()
       if (key && !this.starting.has(key)) this.startCancels.delete(key)
     }
+  }
+
+  /** Relay the agent's turn to this step until it ends or a steer releases it. */
+  private async readLiveTurn(
+    poolKey: string,
+    pooled: PooledSession,
+    live: NonNullable<PooledSession["live"]>,
+    cursor: HistoryCursor | undefined,
+    input: { onUpdate?: (update: SessionUpdate) => void; signal?: AbortSignal },
+  ): Promise<AcpRunResult> {
+    let released = false
+    try {
+      const step = await live.turn.read(input.onUpdate, input.signal)
+      released = step.released
+      if (cursor && step.produced && step.result.stopReason !== "cancelled") this.markReplied(poolKey, pooled, cursor)
+      return released ? { ...step.result, released } : step.result
+    } finally {
+      if (!released && pooled.live === live) pooled.live = undefined
+    }
+  }
+
+  /** End a released turn no step will read on, and drop what it said since. */
+  private discardReleased(pooled: PooledSession) {
+    const live = pooled.live
+    if (!live?.turn.released) return
+    live.turn.discard()
+    void live.turn.over().then(() => {
+      if (live.turn.released && pooled.live === live) pooled.live = undefined
+    })
+  }
+
+  /** A cancelled turn takes the tools it was still running with it. */
+  private forgetHandedOver(pooled: PooledSession, live: NonNullable<PooledSession["live"]>) {
+    for (const id of live.handedOver) pooled.backgroundTools.delete(id)
+  }
+
+  /**
+   * Bring this step's message into the turn a steer released. Otherwise that turn is over and its unread output
+   * relayed, and the message needs a prompt of its own.
+   */
+  private async joinLiveTurn(
+    state: AcpServerState,
+    pooled: PooledSession,
+    poolKey: string,
+    input: {
+      prompt: string | { reused: string; system?: string }
+      history?: readonly HistoryMessage[]
+      key?: string
+      onUpdate?: (update: SessionUpdate) => void
+      signal?: AbortSignal
+    },
+    selection: AcpSelection,
+    catalog: McpCatalog | undefined,
+    onJoined: () => void,
+  ): Promise<{ result: AcpRunResult } | "ended" | undefined> {
+    const live = pooled.live
+    if (!live?.turn.released) return undefined
+    live.turn.claim()
+    // No step is reading the turn yet, so stopping this one has to reach it from here.
+    const abort = () => live.turn.cancel()
+    input.signal?.addEventListener("abort", abort, { once: true })
+    let reverted = false
+    let failure: { error: unknown } | undefined
+    try {
+      const position = input.history && pooled.cursor && (await this.followHistory(pooled, pooled.cursor, input.history))
+      reverted = position?.reverted === true
+      const sameSession =
+        pooled.mcpScope === catalog?.scope &&
+        pooled.selection?.model === selection.model &&
+        pooled.selection?.effort === selection.effort
+      const prompt = this.unseenPrompt(pooled, input)
+      // Whatever only a prompt can do ends the turn: a command, another model, or telling the agent what it missed.
+      if (sameSession && !reverted && !position?.missed.length && !isCommand(prompt, state.commands)) {
+        if (live.turn.running && !input.signal?.aborted && (await this.handOver(poolKey, pooled, live, prompt, input))) {
+          const cursor = input.history && advanceCursor(input.history, pooled.cursor, false)
+          if (cursor) this.setCursor(poolKey, pooled, cursor)
+          this.log("debug", `ACP session ${pooled.sessionId} took a steered message into its running turn`)
+          onJoined()
+          const reading = this.readLiveTurn(poolKey, pooled, live, cursor, input)
+          // Another message came while this one was being handed over.
+          if (input.key && this.startCancels.delete(input.key)) this.steer(input.key)
+          return { result: await reading }
+        }
+      }
+    } catch (error) {
+      if (!live.turn.released || pooled.live !== live) throw error
+      failure = { error }
+    } finally {
+      input.signal?.removeEventListener("abort", abort)
+    }
+    await live.turn.settle()
+    if (pooled.live === live) pooled.live = undefined
+    const unread = reverted ? [] : live.turn.takeBuffered()
+    for (const update of unread) {
+      // The prompt that follows in this step may use the same tool ids over again.
+      input.onUpdate?.(update.toolCallId ? { ...update, toolCallId: `${update.toolCallId}:earlier` } : update)
+    }
+    if (input.signal?.aborted) return { result: { stopReason: "cancelled", text: "" } }
+    if (failure) throw failure.error
+    if (unread.some((update) => update.sessionUpdate === "agent_message_chunk")) {
+      input.onUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\n" } })
+    }
+    return "ended"
+  }
+
+  /** The part of this step's message the agent has not been given. */
+  private unseenPrompt(
+    pooled: PooledSession,
+    input: { prompt: string | { reused: string; system?: string }; history?: readonly HistoryMessage[] },
+  ): string {
+    if (typeof input.prompt === "string") return input.prompt
+    const unseen = input.history && pooled.cursor && unseenTurn(input.history, pooled.cursor)
+    if (!unseen) return input.prompt.reused
+    const { system } = input.prompt
+    return system ? `System instructions:\n${system}\n\n---\n\n${unseen}` : unseen
+  }
+
+  /**
+   * Whether the agent took the message into its turn. Throws when that stays unknown: sending it again could make
+   * the agent act on it twice.
+   */
+  private async handOver(
+    poolKey: string,
+    pooled: PooledSession,
+    live: NonNullable<PooledSession["live"]>,
+    prompt: string,
+    input: { history?: readonly HistoryMessage[]; signal?: AbortSignal },
+  ): Promise<boolean> {
+    const wait = new AbortController()
+    const answer = pooled.client
+      .steer(pooled.sessionId, prompt, this, { timeout: this.steerAnswerMs, signal: wait.signal })
+      .catch((error: unknown) => {
+        if (agentRefused(error)) {
+          if (isUnknownSession(error)) pooled.forgotten = true
+          return false
+        }
+        this.log("debug", `no answer from ACP session ${pooled.sessionId} to a steered message: ${errorMessage(error)}`)
+        return undefined
+      })
+    const overdue = live.turn.over().then(async () => {
+      await sleep(STEER_ANSWER_GRACE_MS)
+      return undefined
+    })
+    try {
+      const taken = await untilAborted(Promise.race([answer, overdue]), input.signal)
+      if (taken !== undefined) return taken
+    } finally {
+      wait.abort()
+    }
+    const cursor = input.history && uncertainCursor(input.history, pooled.cursor)
+    if (cursor) this.setCursor(poolKey, pooled, cursor)
+    if (input.signal?.aborted) return false
+    throw new Error(
+      "The agent did not confirm that it received this message, so its turn was stopped. The message was not sent again in case the agent already acted on it.",
+    )
+  }
+
+  /** The open ACP sessions of one OpenCode session on a server, in any directory. */
+  private pooledFor(server: string | undefined, key: string) {
+    return [...this.pools.values()].filter((pooled) => (server === undefined || pooled.server === server) && pooled.key === key && !pooled.broken)
   }
 
   private onTurnFailed(poolKey: string, pooled: PooledSession, error: unknown) {
@@ -1663,6 +1884,36 @@ export class AcpServerManager {
     return [...this.pools.values()].some((entry) => entry.key === key && entry.active > 0 && !entry.broken)
   }
 
+  /**
+   * Let OpenCode deliver a steer. An agent that takes messages mid-turn keeps working while the step ends; the
+   * next step hands it the message. Any other agent's turn is cancelled.
+   */
+  steer(key: string) {
+    const entries = this.pooledFor(undefined, key).filter((entry) => entry.live)
+    const pooled = entries.find((entry) => entry.active > 0 && entry.live?.turn.reading)
+    if (!pooled && entries.some((entry) => entry.live?.turn.released && entry.live.turn.running)) {
+      // The step on its way to the turn was built without this message, so it has to make room in turn.
+      if (this.starting.has(key)) this.startCancels.add(key)
+      return
+    }
+    const live = pooled?.live
+    // A question the user is looking at belongs to the step that asked it.
+    if (!pooled || !live || !pooled.client.canSteer || live.asking) return this.interrupt(key)
+    // What still runs reports to the next step, which has not seen these calls start.
+    this.recordUnfinishedTools(pooled, live.tools, "released")
+    for (const [id, tool] of live.tools) if (!tool.terminal) live.handedOver.add(id)
+    live.tools.clear()
+    live.turn.release()
+    this.log("debug", `released ACP session ${pooled.sessionId} for a steered message`)
+  }
+
+  /** The user stopped the session: end a turn that is between steps, where no request is left to abort. */
+  abandon(key: string) {
+    // A step on its way to the turn has a request of its own, which a stop aborts.
+    if (this.starting.has(key)) return
+    for (const pooled of this.pooledFor(undefined, key)) this.discardReleased(pooled)
+  }
+
   /** End the current ACP turn so OpenCode can deliver its queued steer next. */
   interrupt(key: string) {
     const pooled = [...this.pools.values()]
@@ -1687,7 +1938,7 @@ export class AcpServerManager {
     await this.dropReverted(input.server, input.key)
     const prefix = `${input.server}\u0000${input.key}\u0000`
     const pooled = [...this.pools.entries()]
-      .filter(([poolKey, entry]) => poolKey.startsWith(prefix) && !entry.broken)
+      .filter(([poolKey, entry]) => poolKey.startsWith(prefix) && !entry.broken && !entry.forgotten)
       .map(([, entry]) => entry)
       .sort((left, right) => right.lastUsed - left.lastUsed)[0]
     if (!pooled) return { status: "no-session" }
@@ -1695,7 +1946,8 @@ export class AcpServerManager {
 
     let tokens: { before: number; after: number } | undefined
     pooled.pending += 1
-    const run = pooled.queue.then(() => {
+    const run = pooled.queue.then(async () => {
+      if (pooled.live?.turn.released) await pooled.live.turn.settle()
       if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
       return pooled.client.prompt(pooled.sessionId, "/compact", {
         owner: this,
@@ -1831,6 +2083,34 @@ function isUnknownSession(error: unknown) {
   if (!isAcpError(error)) return false
   if (error.code === ACP_UNKNOWN_SESSION) return true
   return /unknown (acp )?session|session .*not found|session .*does not exist/i.test(error.message)
+}
+
+/** Settle with `promise`, or resolve as soon as `signal` aborts, leaving `promise` to finish on its own. */
+async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return undefined
+  }
+  let onAbort = () => {}
+  const aborted = new Promise<undefined>((resolve) => {
+    onAbort = () => resolve(undefined)
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([promise, aborted])
+  } finally {
+    signal.removeEventListener("abort", onAbort)
+    promise.catch(() => {})
+  }
+}
+
+/**
+ * The agent answered the request with an error, as opposed to a timeout, cancel, or exit. An unknown-session
+ * code counts too: only agents send it, and an `AcpClient` from an older plugin build marks nothing.
+ */
+function agentRefused(error: unknown): error is AcpError {
+  return isAcpError(error) && (error.fromAgent === true || error.code === ACP_UNKNOWN_SESSION)
 }
 
 /** Whether two advertised command lists are the same, so a rebuild can be skipped. */

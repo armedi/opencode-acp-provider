@@ -313,6 +313,17 @@ Model discovery runs once per agent configuration per OpenCode service process. 
 variants are learned on first selection and shared across locations and plugin reloads.
 Restarting the service refreshes discovery. Slash commands are still discovered per location.
 
+## Messages sent while an agent works
+
+A message sent while the agent works reaches it at once. Agents that advertise `_session/steering`, such as Claude and
+Codex, take it into the running turn, so a command that is still running is not stopped. OpenCode shows such a command
+as still running, and its result under the message. The turn keeps its original `promptTimeoutMs`, however many
+messages join it.
+
+The turn is cancelled and the message sent as a new prompt when the agent has no such support, when a permission
+prompt is waiting for an answer, or when the message is a slash command, picks another model or provider, or
+follows a revert. It is also cancelled when OpenCode compacts the conversation before it delivers the message.
+
 ## Switching models and reverting
 
 An agent keeps its own copy of the conversation in its ACP session, so a turn normally sends only the new message.

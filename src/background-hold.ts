@@ -19,6 +19,8 @@ export interface BackgroundHoldOptions {
   owns: (sessionID: string) => Promise<boolean>
   /** OpenCode's event stream, to release the hold when the session gets input or is interrupted. */
   subscribe?: (signal: AbortSignal) => AsyncIterable<{ type: string; data?: { sessionID?: unknown } }>
+  /** The session's execution was stopped. */
+  onInterrupted?: (sessionID: string) => void
   /** How often to check whether the background work finished. */
   pollMs?: number
   /** Longest one hold may last; `0` disables the cap. */
@@ -67,7 +69,10 @@ export function createBackgroundHold(options: BackgroundHoldOptions) {
           const sessionID = event.data?.sessionID
           if (typeof sessionID !== "string") continue
           if (event.type === INBOX_ENQUEUED) releaseAll(sessionID, false)
-          else if (event.type === INTERRUPTED) releaseAll(sessionID, true)
+          else if (event.type === INTERRUPTED) {
+            options.onInterrupted?.(sessionID)
+            releaseAll(sessionID, true)
+          }
         }
       } catch {
         // The stream ends on dispose; holds still end by polling or the cap.
