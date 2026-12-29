@@ -107,7 +107,7 @@ function optionsFor(sessionId) {
 
 function handle(message) {
   if (!message || typeof message !== "object") return
-  if (message.method && message.id !== undefined && argument("--rpc-log")) {
+  if (message.method && argument("--rpc-log")) {
     appendFileSync(argument("--rpc-log"), `${JSON.stringify({ method: message.method, params: message.params })}\n`)
   }
   if (!message.method) {
@@ -153,6 +153,7 @@ function handle(message) {
             ...(canRestore ? { loadSession: true } : {}),
           },
           authMethods: [],
+          ...(process.argv.includes("--steering") ? { _meta: { steering: { supported: true } } } : {}),
         },
       })
     }
@@ -249,6 +250,30 @@ function handle(message) {
     case "session/set_mode":
     case "session/close":
       return send({ jsonrpc: "2.0", id: message.id, result: {} })
+    case "_session/steering": {
+      const { sessionId, prompt } = message.params
+      const turn = runningTurns.get(sessionId)
+      if (!turn) return send({ jsonrpc: "2.0", id: message.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } })
+      const text = prompt.map((block) => block.text ?? block.type).join("\n")
+      if (text.includes("no answer")) {
+        if (text.includes("and end")) {
+          runningTurns.delete(sessionId)
+          send({ jsonrpc: "2.0", id: turn.id, result: { stopReason: "end_turn" } })
+        }
+        return
+      }
+      if (text.includes("forgotten")) {
+        return send({ jsonrpc: "2.0", id: message.id, error: { code: -32002, message: `unknown session: ${sessionId}` } })
+      }
+      if (text.includes("refuse")) return send({ jsonrpc: "2.0", id: message.id, result: { outcome: "failed" } })
+      send({ jsonrpc: "2.0", id: message.id, result: { outcome: "injected" } })
+      update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed", rawOutput: { stdout: "built" } })
+      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `steered:${text}` } })
+      if (text.includes("keep going")) return
+      runningTurns.delete(sessionId)
+      send({ jsonrpc: "2.0", id: turn.id, result: { stopReason: "end_turn" } })
+      return
+    }
     case "session/prompt": {
       const sessionId = message.params?.sessionId
       const text = (message.params?.prompt ?? [])
@@ -559,6 +584,19 @@ function handle(message) {
       if (/\bsteer-me\b/i.test(text)) {
         // Hold the turn open until the client cancels it.
         runningTurns.set(sessionId, { id: message.id, text })
+        if (process.argv.includes("--steering")) {
+          if (text.includes("silently")) return
+          update(sessionId, { sessionUpdate: "tool_call", toolCallId: "long", title: "build", kind: "execute", status: "in_progress", rawInput: { command: "build" } })
+          const ends = /ends in (\d+)/.exec(text)
+          if (ends) {
+            setTimeout(() => {
+              runningTurns.delete(sessionId)
+              update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed", rawOutput: { stdout: "built" } })
+              update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "all done" } })
+              send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
+            }, Number(ends[1]))
+          }
+        }
         update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "working" } })
         return
       }

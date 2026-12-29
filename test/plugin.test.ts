@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -280,6 +280,94 @@ test("bounds fallback provider requests without rewriting other providers' promp
     expect(title.messages).toEqual(primary.messages)
   } finally {
     await cleanup?.()
+  }
+})
+
+test("passes the conversation from the context hook to the agent's turn", async () => {
+  const hooks = new Map<string, (event: any) => void>()
+  const registration = { dispose: async () => {} }
+  let sdkHook: ((event: any) => void) | undefined
+  const cleanup = await plugin.setup({
+    location: { directory: tmpdir() },
+    options: { skills: false, mcp: false, commands: false, logLevel: "error", servers: [{ id: "fake", command: [process.execPath, agent] }] },
+    provider: { transform: async () => registration, async reload() {} },
+    aisdk: {
+      async hook(_name: string, handler: (event: any) => void) {
+        sdkHook = handler
+        return registration
+      },
+    },
+    session: {
+      async hook(name: string, handler: (event: any) => void) {
+        hooks.set(name, handler)
+        return registration
+      },
+    },
+  } as unknown as Plugin.Context)
+  try {
+    const sdkEvent: any = { package: "acp", model: { providerID: "acp-fake", modelID: "fake::fast" } }
+    sdkHook!(sdkEvent)
+    const model = sdkEvent.sdk.languageModel()
+    const turn = async (...rows: Array<[id: string, role: string, text: string]>) => {
+      const messages = rows.map(([id, role, text]) => ({ id, role, content: [{ type: "text", text }] }))
+      await hooks.get("context")!({ sessionID: "ses_follow", model: { providerID: "acp-fake", modelID: "fake::fast" }, system: [], messages })
+      const { content } = await model.doGenerate({ prompt: messages, headers: { "x-opencode-session-id": "ses_follow" } })
+      return content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("")
+    }
+    await turn(["u1", "user", "one"])
+    const reply = await turn(["u1", "user", "one"], ["a1", "assistant", "got:one"], ["u2", "user", "two"], ["b2", "assistant", "from another"], ["u3", "user", "three"])
+    expect(reply).toContain("User: two\n\nAssistant: from another\n</missed-conversation>\n\nthree")
+  } finally {
+    await cleanup?.()
+  }
+})
+
+test("ends the turn a steer released when the message goes to a provider that is not an ACP agent", async () => {
+  const hooks = new Map<string, (event: any) => Promise<void> | void>()
+  const registration = { dispose: async () => {} }
+  let sdkHook: ((event: any) => void) | undefined
+  const dir = await mkdtemp(join(tmpdir(), "acp-other-provider-"))
+  const log = join(dir, "rpc.jsonl")
+  const cleanup = await plugin.setup({
+    location: { directory: tmpdir() },
+    options: {
+      skills: false, mcp: false, commands: false, logLevel: "error",
+      servers: [{ id: "fake", command: [process.execPath, agent, "--steering", "--rpc-log", log] }],
+    },
+    provider: { transform: async () => registration, async reload() {} },
+    aisdk: {
+      async hook(_name: string, handler: (event: any) => void) {
+        sdkHook = handler
+        return registration
+      },
+    },
+    session: {
+      async hook(name: string, handler: (event: any) => void) {
+        hooks.set(name, handler)
+        return registration
+      },
+    },
+  } as unknown as Plugin.Context)
+  const cancelled = async () => (await readFile(log, "utf8")).includes('"session/cancel"')
+  try {
+    const sdkEvent: any = { package: "acp", model: { providerID: "acp-fake", modelID: "fake::fast" } }
+    sdkHook!(sdkEvent)
+    const model = sdkEvent.sdk.languageModel()
+    const messages = [{ id: "u1", role: "user", content: [{ type: "text", text: "steer-me" }] }]
+    const context = { sessionID: "ses_other", system: [], messages }
+    await hooks.get("context")!({ ...context, model: { providerID: "acp-fake", modelID: "fake::fast" } })
+    const { stream } = await model.doStream({ prompt: messages, headers: { "x-opencode-session-id": "ses_other" } })
+    const reader = stream.getReader()
+    while ((await reader.read()).value?.type !== "tool-call") {}
+    await hooks.get("prompt")!({ sessionID: "ses_other", delivery: "steer", prompt: { text: "for the other one" } })
+    while (!(await reader.read()).done) {}
+    expect(await cancelled()).toBe(false)
+
+    await hooks.get("context")!({ ...context, model: { providerID: "openai", modelID: "gpt" } })
+    while (!(await cancelled())) await Bun.sleep(5)
+  } finally {
+    await cleanup?.()
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
   }
 })
 

@@ -5,7 +5,7 @@ test("interrupts a running turn without looking up the inbox or changing the pro
   const interrupted: string[] = []
   let lookups = 0
   const steer = createSteering({
-    manager: { running: () => true, interrupt: (key) => { interrupted.push(key) } },
+    manager: { running: () => true, steer: (key) => { interrupted.push(key) } },
     localService: async () => { lookups += 1; return undefined },
     directory: "/tmp/project",
     log: () => {},
@@ -37,7 +37,7 @@ test("interrupts a starting turn only if the host is already executing the sessi
   })
   try {
     const steer = createSteering({
-      manager: { running: (key) => key === "starting" && running, interrupt: (key) => { interrupted.push(key) } },
+      manager: { running: (key) => key === "starting" && running, steer: (key) => { interrupted.push(key) } },
       localService: async () => ({ url: server.url.href, password: "secret" }),
       directory: "/tmp/project",
       log: () => {},
@@ -70,7 +70,7 @@ test("allows prompt admission when the active-session response body stalls", asy
   })
   try {
     const steer = createSteering({
-      manager: { running: () => false, interrupt: (key) => { interrupted.push(key) } },
+      manager: { running: () => false, steer: (key) => { interrupted.push(key) } },
       localService: async () => ({ url: server.url.href, password: "secret" }),
       directory: "/tmp/project",
       log: () => {},

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import type { AcpServerManager } from "./server-manager.ts"
 import type { SessionUpdate } from "./acp-client.ts"
 import { applyToolUpdate, planToToolState, type AcpToolState } from "./acp-tools.ts"
+import type { HistoryMessage } from "./history.ts"
 import { buildPrompts, historyLimits, isAuxiliaryRequest, type ChatMessage } from "./prompt.ts"
 import { BodyTooLargeError, endFailedResponse, errorMessage, listenLocal, readBody } from "./util.ts"
 
@@ -30,6 +31,8 @@ export interface ShimOptions {
    * drops their connections. Defaults to 30 minutes, matching one ACP turn.
    */
   drainTimeoutMs?: number
+  /** The OpenCode conversation behind a session's current request. */
+  history?: (key: string) => readonly HistoryMessage[] | undefined
 }
 
 const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
@@ -266,6 +269,7 @@ export async function createShim(options: ShimOptions) {
         key,
         sessionKey: key,
         continuation,
+        history: key ? options.history?.(key) : undefined,
         signal: controller.signal,
         onUpdate: (update: SessionUpdate) => {
           if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text") {
@@ -339,7 +343,7 @@ export async function createShim(options: ShimOptions) {
         for (const state of acpTools.values()) {
           if (state.done || state.hidden) continue
           if (structuredTools) {
-            const note = state.name === "shell" ? "Running in background." : "Still running in background."
+            const note = result.released ? "Still running." : state.name === "shell" ? "Running in background." : "Still running in background."
             const output = state.output ? `${state.output}\n${note}` : note
             writeChunk({
               _acp_tool: {
