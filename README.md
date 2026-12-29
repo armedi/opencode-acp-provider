@@ -73,9 +73,28 @@ reuses the run, and a server restart runs it again.
 
 ## Agents
 
-Tested with the plugin. Each needs its launch command plus the agent-specific setting below; every
-other section applies to all of them. Disabling an agent's own subagent and ask-user tools routes
+Tested with the plugin. A server entry gives an agent its launch command plus the agent-specific setting
+below; every other section applies to all of them. Disabling an agent's own subagent and ask-user tools routes
 delegation and questions through the MCP bridge instead of a second hidden agent loop.
+
+With no `servers` configured, the plugin detects the agents installed on the OpenCode service's `PATH` and
+registers them with default settings: `claude-agent-acp` (id `claude`), `codex-acp` (`codex`), `agy` (`agy`, with
+`acp --process-per-session`) and `grok` (`grok`, with `agent stdio`). Each agent comes from the first absolute
+`PATH` directory that provides it; relative entries are ignored, since they would resolve against a different
+directory when the agent starts. On Windows an agent is found as `<name>.exe`, or as an npm global install (a
+`<name>.cmd` shim with the package under `node_modules` beside it), which is started as `node <entry script>`
+because a `.cmd` shim cannot be spawned without a shell; the `node.exe` next to the shim is preferred, as the shim
+itself does. Installs that put the shim and the package elsewhere (pnpm, Bun, Volta) need a server entry.
+
+Linux distributions and Homebrew's `grok` formula package an unrelated log parser under the same name, so a `grok`
+that resolves to `/usr/bin/grok` or into `Cellar/grok/` is passed over and the search continues. If Grok Build
+itself is installed there, add a server entry.
+
+Set `"autoDetect": true` to add detected agents next to configured servers (a configured id wins), or `false` to
+turn detection off. Command Code is not detected; configure it explicitly. Detection reads the `PATH` of the
+OpenCode service, not of the shell a client runs in, and runs when the plugin starts: after installing an agent
+or changing the service's environment, restart the service. The detected ids are logged at `info`, their commands
+at `debug`. Add a server entry when an agent needs the settings below.
 
 | Server | Command | Auth | Native orchestration tools |
 | --- | --- | --- | --- |
@@ -337,6 +356,7 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 
 | Option | Meaning |
 | --- | --- |
+| `autoDetect` | Register the ACP agents found on `PATH` as servers (see [Agents](#agents)). Defaults to `true` when `servers` is empty and `false` otherwise; a configured server with the same id wins. |
 | `logLevel` | `debug`, `info` (default), `warn`, or `error`. Debug logs also go to `$OPENCODE_ACP_PROVIDER_LOG` (default `opencode-acp-provider-<uid>.log` in the OS temp directory, truncated at 10 MB). |
 | `includeSystem` | Include OpenCode's system message in the ACP prompt. Defaults to `false`; the agent uses its own instructions. Either way, the `<system-*>` blocks OpenCode puts in user messages (such as `<system-reminder>` and `<system-update>`) are always removed before the prompt reaches the agent. |
 | `historyTurns` | Turns of history replayed into a brand new ACP session. Defaults to `16`. |
