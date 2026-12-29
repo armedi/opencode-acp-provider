@@ -15,6 +15,7 @@ import { isCmdCommand } from "./agent-command.ts"
 import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
+import { textOf } from "./prompt.ts"
 import { runSetup } from "./setup.ts"
 import {
   isUnsolicitedActivity,
@@ -24,6 +25,19 @@ import {
   type UnsolicitedTimingOptions,
 } from "./unsolicited.ts"
 import { agentName, errorMessage } from "./util.ts"
+import {
+  catchUpPrompt,
+  advanceCursor,
+  compareHistory,
+  newestSeen,
+  rebuildPrompt,
+  UNTOLD,
+  syncLimits,
+  type ConversationStore,
+  type HistoryCursor,
+  type HistoryMessage,
+  type SyncLimits,
+} from "./history.ts"
 
 export interface AcpServerConfig {
   /** Stable id used for the OpenCode provider and tool arguments. */
@@ -87,6 +101,8 @@ export interface AcpModelInfo {
   defaultEffort?: string
 }
 
+const storedCursorKey = (storeKey: string) => `\u0001cursor\u0000${storeKey}`
+
 export interface AcpServerState {
   config: AcpServerConfig
   client?: AcpClient
@@ -148,6 +164,11 @@ export interface AcpSessionStore {
   delete(key: string): Promise<void>
 }
 
+function isCommand(prompt: string, commands: readonly AcpCommand[] | undefined) {
+  const name = /^\/(\S+)/.exec(prompt)?.[1]
+  return name !== undefined && commands?.some((command) => command.name === name) === true
+}
+
 function normalizeCommand(command: string | string[]): { command: string; args: string[] } {
   if (Array.isArray(command)) {
     if (!command.length || typeof command[0] !== "string" || !command[0].trim()) {
@@ -178,6 +199,10 @@ interface PooledSession {
   /** Scope of the live MCP tool catalog and of the stored conversation. */
   mcpScope?: string
   history: "fresh" | "retained"
+  /** How much of the OpenCode conversation the session has seen; undefined when that is not known. */
+  cursor?: HistoryCursor
+  /** The session replaced one that held reverted messages, so its first prompt replays the conversation. */
+  replay?: boolean
   mcpServers?: AcpMcpServer[]
   cwd: string
   queue: Promise<unknown>
@@ -287,6 +312,9 @@ export class AcpServerManager {
   private startCancels = new Set<string>()
   private mcp?: McpProvider
   private sessions?: AcpSessionStore
+  private syncLimits: SyncLimits
+  private conversations?: ConversationStore
+  private cursorWrites: Promise<void> = Promise.resolve()
   private sweeper?: ReturnType<typeof setInterval>
   private maxSessions: number
   private sessionIdleMs: number
@@ -318,6 +346,10 @@ export class AcpServerManager {
     mcp?: McpProvider
     /** Persisted ACP session ids, so a restarted agent can resume its conversation. */
     sessions?: AcpSessionStore
+    /** Budget for telling an agent what it missed, or replaying the conversation after a revert. */
+    syncLimits?: SyncLimits
+    /** Looks up stored OpenCode messages, to tell a revert from a message a request leaves out. */
+    conversations?: ConversationStore
     log?: LogFn
     initTimeoutMs?: number
     requestTimeoutMs?: number
@@ -352,6 +384,8 @@ export class AcpServerManager {
     this.permissionResolver = input.requestPermission
     this.mcp = input.mcp
     this.sessions = input.sessions
+    this.syncLimits = input.syncLimits ?? syncLimits({})
+    this.conversations = input.conversations
     this.log = input.log ?? (() => {})
     this.initTimeoutMs = input.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS
     this.requestTimeoutMs = input.requestTimeoutMs
@@ -439,6 +473,63 @@ export class AcpServerManager {
     } catch (error) {
       this.log("warn", `could not store ACP session ${sessionId}: ${errorMessage(error)}`)
     }
+  }
+
+  private async loadCursor(storeKey: string, sessionId: string): Promise<HistoryCursor | undefined> {
+    if (!this.sessions) return undefined
+    try {
+      const value = JSON.parse((await this.sessions.get(storedCursorKey(storeKey))) ?? "null")
+      if (value?.sessionId !== sessionId || typeof value.id !== "string") return undefined
+      return {
+        id: value.id,
+        ...(typeof value.checkpoint === "string" ? { checkpoint: value.checkpoint } : {}),
+        ...(Array.isArray(value.since) ? { since: value.since.filter((id: unknown) => typeof id === "string") } : {}),
+        ...(value.replied === true ? { replied: true } : {}),
+      }
+    } catch (error) {
+      this.log("warn", `could not read how much an ACP session has seen: ${errorMessage(error)}`)
+      return undefined
+    }
+  }
+
+  /** Without a cursor the session is unlinked too: it never took its first prompt, so it is not worth resuming. */
+  private setCursor(poolKey: string, pooled: PooledSession, cursor: HistoryCursor | undefined) {
+    const relink = !pooled.cursor
+    pooled.cursor = cursor
+    if (!this.sessions) return
+    const value = JSON.stringify({ sessionId: pooled.sessionId, ...cursor })
+    const storeKey = this.storeKey(poolKey, pooled.mcpScope)
+    const { sessionId } = pooled
+    // Ordered, so a cursor put back after a failed turn is not overtaken by the one it replaces.
+    this.cursorWrites = this.cursorWrites
+      .then(async () => {
+        if (!cursor) return this.forgetSession(storeKey)
+        if (relink) await this.rememberSession(storeKey, sessionId)
+        await this.sessions!.set(storedCursorKey(storeKey), value)
+      })
+      .catch((error) => this.log("warn", `could not store how much an ACP session has seen: ${errorMessage(error)}`))
+  }
+
+  /** The session answered, so a reply that is gone later was reverted. */
+  private markReplied(poolKey: string, pooled: PooledSession, cursor: HistoryCursor) {
+    if (pooled.cursor === cursor) this.setCursor(poolKey, pooled, { ...cursor, replied: true })
+  }
+
+  /** What the session missed, or that it holds messages which were reverted. */
+  private async followHistory(pooled: PooledSession, cursor: HistoryCursor, history: readonly HistoryMessage[]) {
+    const { missed, compacted, absent, replyAbsent, likelyReverted } = compareHistory(history, cursor)
+    const stored = await this.stillStored(pooled.key, cursor, { message: absent, reply: replyAbsent })
+    return { missed, compacted, reverted: stored === false || (stored === undefined && likelyReverted) }
+  }
+
+  /** Whether the host still has the newest message the session handled and its reply, undefined when unknown. */
+  private async stillStored(key: string, cursor: HistoryCursor, check: { message: boolean; reply: boolean }) {
+    const id = newestSeen(cursor)
+    const [message, reply] = await Promise.all([
+      check.message ? this.conversations?.exists(key, id).catch(() => undefined) : true,
+      check.reply ? this.conversations?.replied(key, id).catch(() => undefined) : true,
+    ])
+    return message === false || reply === false ? false : message
   }
 
   private async forgetSession(poolKey: string) {
@@ -575,12 +666,13 @@ export class AcpServerManager {
     selection: AcpSelection,
     poolKey: string,
     catalog?: McpCatalog,
+    reverted = false,
   ) {
     const previous = pooled.selection
     const sameScope = pooled.mcpScope === catalog?.scope
-    if (sameScope && previous && previous.model === selection.model && previous.effort === selection.effort) return
+    if (!reverted && sameScope && previous && previous.model === selection.model && previous.effort === selection.effort) return
     pooled.selection = undefined
-    if (sameScope && previous && (selection.model || previous.model === undefined)) {
+    if (!reverted && sameScope && previous && (selection.model || previous.model === undefined)) {
       try {
         const modelChanged = previous.model !== selection.model
         if (modelChanged && selection.model) {
@@ -607,7 +699,8 @@ export class AcpServerManager {
       }
     }
 
-    // A scope change needs a fresh catalog and history. Some agents also cannot
+    // A scope change needs a fresh catalog and history, and ACP cannot take
+    // reverted messages back out of a session. Some agents also cannot
     // change a live selection or reset to the provider default. Keep the queue
     // and replay the visible OpenCode conversation into the new ACP session.
     // Issue a fresh MCP bridge lease for the replacement ACP session so it
@@ -660,6 +753,8 @@ export class AcpServerManager {
     const oldSession = pooled.sessionId
     pooled.sessionId = session.sessionId
     pooled.history = "fresh"
+    const followed = pooled.cursor !== undefined
+    pooled.cursor = undefined
     pooled.selection = selection
     pooled.mcpScope = catalog?.scope
     pooled.backgroundTools.clear()
@@ -669,7 +764,9 @@ export class AcpServerManager {
       pooled.mcpServers = lease.servers
       pooled.mcpRelease = lease.release
     }
-    await this.rememberSession(this.storeKey(poolKey, pooled.mcpScope), session.sessionId)
+    // Stored with the cursor once it has been told the conversation; a restart before that goes back to the old
+    // session, whose cursor says what to do.
+    if (!followed) await this.rememberSession(this.storeKey(poolKey, pooled.mcpScope), session.sessionId)
     await pooled.client.closeSession(oldSession, this).catch(() => {})
   }
 
@@ -896,6 +993,8 @@ export class AcpServerManager {
     key?: string
     sessionKey?: string
     continuation?: string
+    /** The OpenCode conversation up to this turn, to notice what the ACP session missed or should not know. */
+    history?: readonly HistoryMessage[]
     signal?: AbortSignal
     onUpdate?: (update: SessionUpdate) => void
   }): Promise<AcpRunResult> {
@@ -979,15 +1078,29 @@ export class AcpServerManager {
             return { stopReason: "cancelled", text: "" }
           }
           existing.active += 1
+          // The agent is already answering, so what it missed waits for its next prompt.
+          const position = input.history && existing.cursor && (await this.followHistory(existing, existing.cursor, input.history))
+          if (existing.broken || input.signal?.aborted) {
+            turn.cancel()
+            if (!existing.broken) existing.client.cancelTurn(existing.sessionId, this)
+            existing.active = Math.max(0, existing.active - 1)
+            if (existing.broken) throw new Error(`ACP session ${existing.sessionId} is no longer usable`)
+            return { stopReason: "cancelled", text: "" }
+          }
+          const behind = position !== undefined && (position.compacted || position.missed.length > 0)
+          // After a revert the cursor stays on the reverted message, for the next prompt to notice.
+          const seen = position?.reverted ? undefined : input.history && advanceCursor(input.history, existing.cursor, behind)
           finishStarting()
           try {
             if (key && this.startCancels.delete(key)) {
               existing.client.cancelTurn(existing.sessionId, this)
               turn.cancel()
             }
-            return await turn.attach(input.onUpdate, input.signal, () => {
+            const result = await turn.attach(input.onUpdate, input.signal, () => {
               existing.client.cancelTurn(existing.sessionId, this)
             })
+            if (seen) this.setCursor(poolKey, existing, result.stopReason === "cancelled" ? seen : { ...seen, replied: true })
+            return result
           } finally {
             existing.active = Math.max(0, existing.active - 1)
           }
@@ -1024,6 +1137,7 @@ export class AcpServerManager {
           const storeKey = this.storeKey(poolKey, catalog?.scope)
           let session: { sessionId: string } | undefined
           let reused = false
+          let cursor: HistoryCursor | undefined
           try {
             // A plugin reload or an agent crash leaves a fresh process with no
             // sessions. Reattach to the one this OpenCode session had instead of
@@ -1093,6 +1207,7 @@ export class AcpServerManager {
             }
             // Set effort after model: changing models can reset it.
             await this.applyEffort(state, client, session.sessionId, model, effort)
+            if (reused) cursor = await this.loadCursor(storeKey, session.sessionId)
           } catch (error) {
             lease?.release()
             if (session) await client.closeSession(session.sessionId, this).catch(() => {})
@@ -1112,6 +1227,7 @@ export class AcpServerManager {
             selection: { model, effort },
             mcpScope: catalog?.scope,
             history: reused ? "retained" : "fresh",
+            cursor,
             mcpServers: lease?.servers,
             cwd,
             queue: Promise.resolve(),
@@ -1157,19 +1273,54 @@ export class AcpServerManager {
         if (pooled.activeUnsolicited && !pooled.activeUnsolicited.attached) {
           pooled.activeUnsolicited.finish("end_turn")
         }
-        await this.select(state, pooled, { model, effort }, poolKey, catalog)
+        let position: Awaited<ReturnType<AcpServerManager["followHistory"]>> | undefined
+        // Read here: an earlier queued turn moves the cursor.
+        if (input.history && pooled.cursor && pooled.history === "retained") {
+          position = await this.followHistory(pooled, pooled.cursor, input.history)
+          this.assertLive()
+          if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
+          if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
+        }
+        if (position?.reverted) {
+          this.log("debug", `messages ACP session ${pooled.sessionId} had seen were reverted; replaying in a fresh session`)
+        }
+        await this.select(state, pooled, { model, effort }, poolKey, catalog, position?.reverted)
+        if (position?.reverted) pooled.replay = true
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
         if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
         let prompt =
           typeof input.prompt === "string"
             ? input.prompt
             : pooled.history === "retained" ? input.prompt.reused : input.prompt.fresh
+        const fresh = pooled.history === "fresh"
+        let missed = false
+        if (typeof input.prompt !== "string" && input.history) {
+          if (fresh) {
+            if (pooled.replay) {
+              // Reverting only a reply leaves its message in the turn, so a command need not start the whole prompt.
+              const last = input.history.at(-1)
+              const command = last?.message.role === "user" ? textOf(last.message) : ""
+              missed = input.history.length > 1 && isCommand(command, state.commands)
+              prompt = missed
+                ? command
+                : rebuildPrompt(compareHistory(input.history, UNTOLD).missed, input.prompt.reused, this.syncLimits)
+            }
+          } else if (position?.missed.length) {
+            // An agent only recognizes a command at the start of the prompt, so what it missed waits a turn.
+            missed = isCommand(prompt, state.commands)
+            const lead = pooled.cursor?.id === UNTOLD.id ? rebuildPrompt : catchUpPrompt
+            if (!missed) prompt = lead(position.missed, prompt, this.syncLimits)
+          }
+        }
         const instructions = catalog?.instructions
         const system = typeof input.prompt === "string" ? undefined : input.prompt.system
         if (instructions && !system?.includes(instructions)) prompt = `${instructions}\n\n---\n\n${prompt}`
         pooled.active += 1
         finishStarting()
         pooled.history = "retained"
+        const previousCursor = pooled.cursor
+        const cursor = input.history && advanceCursor(input.history, previousCursor ?? (missed ? UNTOLD : undefined), missed)
+        if (cursor) this.setCursor(poolKey, pooled, cursor)
         const turnTools = new Map<string, TurnToolRecord>()
         const turn = pooled.client
           .prompt(pooled.sessionId, prompt, {
@@ -1183,7 +1334,18 @@ export class AcpServerManager {
           })
           .then((result) => {
             this.recordUnfinishedTools(pooled, turnTools, result.stopReason)
+            pooled.replay = false
+            if (cursor && result.stopReason !== "cancelled" && (result.text.trim() || turnTools.size)) this.markReplied(poolKey, pooled, cursor)
             return result
+          })
+          .catch((error: unknown) => {
+            // The agent may not have kept a prompt it failed on, so the next turn tells it again.
+            const cancelled = isAcpError(error) && error.code === ACP_REQUEST_CANCELLED
+            if (cursor && !cancelled && pooled.cursor === cursor && (fresh || previousCursor)) {
+              this.setCursor(poolKey, pooled, previousCursor)
+              if (fresh) pooled.history = "fresh"
+            }
+            throw error
           })
           .finally(() => {
             pooled.active = Math.max(0, pooled.active - 1)
@@ -1522,6 +1684,7 @@ export class AcpServerManager {
    * one would compact nothing. The command waits behind any running turn.
    */
   async compact(input: { server: string; key: string }): Promise<AcpCompactResult> {
+    await this.dropReverted(input.server, input.key)
     const prefix = `${input.server}\u0000${input.key}\u0000`
     const pooled = [...this.pools.entries()]
       .filter(([poolKey, entry]) => poolKey.startsWith(prefix) && !entry.broken)
@@ -1552,6 +1715,17 @@ export class AcpServerManager {
     } finally {
       pooled.pending = Math.max(0, pooled.pending - 1)
       pooled.lastUsed = Date.now()
+    }
+  }
+
+  /** A session that holds reverted messages would put them in its summary; the next turn opens a new one. */
+  private async dropReverted(server: string, key: string) {
+    for (const [poolKey, pooled] of [...this.pools]) {
+      if (pooled.server !== server || pooled.key !== key || pooled.broken || !pooled.cursor) continue
+      const stored = await this.stillStored(key, pooled.cursor, { message: true, reply: pooled.cursor.replied === true })
+      if (stored !== false || pooled.pending > 0 || this.pools.get(poolKey) !== pooled) continue
+      await this.dropPool(poolKey, pooled)
+      await this.forgetSession(this.storeKey(poolKey, pooled.mcpScope))
     }
   }
 
@@ -1648,6 +1822,8 @@ export class AcpServerManager {
     this.leases.clear()
     for (const state of this.servers.values()) state.client = undefined
     if (this.ownsAgents) await this.agents.stop()
+    // The next manager reads these to resume.
+    await this.cursorWrites
   }
 }
 
