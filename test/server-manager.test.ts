@@ -896,6 +896,49 @@ test("a new conversation session adds newly offered models", async () => {
   }
 })
 
+test("a listed model the agent offers later makes the server usable", async () => {
+  const { agentArgs, offer } = await changingModels()
+  const shared = agentPool()
+  const directory = await cwd()
+  const published: string[] = []
+  const command = [process.execPath, agent, ...agentArgs]
+  const listed = new AcpServerManager({
+    servers: [{ id: "fake", command, models: ["newer"] }], defaultCwd: directory, agents: shared, onModels: (server) => void published.push(server),
+  })
+  const other = new AcpServerManager({ servers: [{ id: "fake", command }], defaultCwd: directory, agents: shared })
+  try {
+    await listed.initialize()
+    expect(listed.get("fake")?.error).toContain("advertised no model matching")
+    await offer("fast", "newer")
+    await other.initialize()
+    expect(modelIds(listed)).toEqual(["newer"])
+    expect(listed.get("fake")?.error).toBeUndefined()
+    expect(published).toEqual(["fake"])
+    expect((await listed.run({ server: "fake", model: "newer", prompt: "hi", key: "k1" })).text).toBe("got:hi")
+  } finally {
+    await Promise.all([listed.stop(), other.stop()])
+  }
+})
+
+test("a retry finds a listed model the agent offers later without any other session", async () => {
+  const { agentArgs, offer } = await changingModels()
+  const instance = new AcpServerManager({
+    servers: [{ id: "fake", command: [process.execPath, agent, ...agentArgs], models: ["newer"] }], defaultCwd: await cwd(), discoverCommands: false,
+  })
+  try {
+    await instance.initialize()
+    const state = instance.get("fake")!
+    expect(state.models).toEqual([])
+    expect(state.retryable).toBe(true)
+    await offer("fast", "newer")
+    await instance.refresh(state)
+    expect(modelIds(instance)).toEqual(["newer"])
+    expect((await instance.run({ server: "fake", model: "newer", prompt: "hi", key: "k1" })).text).toBe("got:hi")
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("a rejected model still publishes what the agent offers now", async () => {
   const { agentArgs, offer } = await changingModels()
   const { instance } = manager({ defaultCwd: await cwd(), agentArgs, discoverCommands: false })

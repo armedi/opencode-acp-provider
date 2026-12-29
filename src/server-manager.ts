@@ -875,7 +875,8 @@ export class AcpServerManager {
       }
       const catalog = await discovery
       this.assertLive()
-      if (cached && this.discoverCommands) {
+      // Without a match for `models` this is a retry, which has to ask the agent what it offers now.
+      if (cached && (this.discoverCommands || !this.visibleModels(config, catalog).models.length)) {
         await this.withDiscoverySession(state, client, (session) => this.addModels(state, catalog, session.models)).catch(
           (error) => {
             this.log("debug", `could not discover ACP commands for "${config.id}": ${errorMessage(error)}`)
@@ -888,8 +889,19 @@ export class AcpServerManager {
         state.retryable = false
         throw new Error(`ACP server "${config.id}" does not expose an ACP model selector; use "default" or omit "model"`)
       }
+      state.efforts = catalog.efforts
+      const onModels = () => {
+        const visible = this.visibleModels(config, catalog)
+        if (!visible.models.length) return
+        Object.assign(state, visible)
+        state.error = undefined
+        this.onModels?.(config.id)
+      }
+      // Before the check below: an agent can offer a listed model later.
+      this.forgetCatalog(config.id)
+      catalog.onModels.add(onModels)
+      this.catalogs.set(config.id, { catalog, onModels })
       if (!models.length) {
-        state.retryable = false
         throw new Error(`ACP server "${config.id}" advertised no model matching "models" (${config.models?.join(", ")})`)
       }
       if (config.model && !models.some((model) => model.id === config.model)) {
@@ -902,15 +914,7 @@ export class AcpServerManager {
       state.sharedModels = sharedModels
       state.defaultModel = catalog.defaultModel
       state.modelConfigID = catalog.modelConfigID
-      state.efforts = catalog.efforts
       state.effortConfigID = catalog.effortConfigID
-      const onModels = () => {
-        Object.assign(state, this.visibleModels(config, catalog))
-        this.onModels?.(config.id)
-      }
-      this.forgetCatalog(config.id)
-      catalog.onModels.add(onModels)
-      this.catalogs.set(config.id, { catalog, onModels })
       state.initialized = true
       state.error = undefined
       this.log("info", `ACP server "${config.id}" ready with ${models.length} model(s)`)

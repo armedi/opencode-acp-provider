@@ -280,8 +280,9 @@ export default Plugin.define({
       // A model's effort levels are learned when it is first selected; refresh its variants.
       onModels: (server) => {
         const state = manager.get(server)
-        if (!state || disposed || !registered.has(server)) return
-        void publishInventory(state).then(() => persistInventory(state))
+        if (state && !disposed) void updateInventory(state).catch((error) => {
+          if (!disposed) log("warn", `could not register ACP server "${server}": ${errorMessage(error)}`)
+        })
       },
       onUnsolicited: (turn) => {
         if (!disposed) void wakeSessionForUnsolicited(turn)
@@ -447,6 +448,7 @@ export default Plugin.define({
       try {
         const local = state.models.length > state.sharedModels.length
         await writeInventory(ctx.storage, state.config, { ...inventory, models: state.sharedModels })
+        if (disposed) return
         await writeLocalInventory(ctx.storage, state.config, manager.directoryFor(state.config), local ? inventory : undefined)
       } catch (error) {
         log(
@@ -454,6 +456,18 @@ export default Plugin.define({
           `could not cache models for ACP server "${state.config.id}": ${errorMessage(error)}`,
         )
       }
+    }
+
+    const inventoryUpdates = new Map<string, Promise<void>>()
+    /** Publish and cache a server's models, one update at a time, so none is lost while the provider registers. */
+    const updateInventory = (state: AcpServerState) => {
+      const update = (inventoryUpdates.get(state.config.id) ?? Promise.resolve()).then(async () => {
+        if (disposed) return
+        // An instance that unloaded meanwhile must not overwrite what its replacement cached.
+        if ((await publishInventory(state)) && !disposed) await persistInventory(state)
+      })
+      inventoryUpdates.set(state.config.id, update.catch(() => {}))
+      return update
     }
 
     const scheduleRetry = (state: AcpServerState, attempt: number) => {
@@ -466,8 +480,7 @@ export default Plugin.define({
             await manager.refresh(state)
             if (disposed) return
             if (state.models.length) {
-              await publishInventory(state)
-              await persistInventory(state)
+              await updateInventory(state)
               log("info", `ACP server "${state.config.id}" refreshed after retry`)
               return
             }
@@ -727,8 +740,7 @@ export default Plugin.define({
       void manager.initialize(async (state) => {
         try {
           if (state.models.length) {
-            await publishInventory(state)
-            await persistInventory(state)
+            await updateInventory(state)
             return
           }
           if (disposed) return
@@ -741,7 +753,7 @@ export default Plugin.define({
             log("error", `ACP server "${state.config.id}" cannot be registered: ${state.error ?? "no models available"}`)
             return
           } else {
-            log("warn", `deferring provider for ACP server "${state.config.id}": no models available yet`)
+            log("warn", `deferring provider for ACP server "${state.config.id}": ${state.error ?? "no models available yet"}`)
           }
         } catch (error) {
           if (disposed) return

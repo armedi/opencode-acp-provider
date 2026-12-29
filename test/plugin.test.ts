@@ -602,3 +602,86 @@ test("a directory keeps its later models across a reload without passing them on
     await rm(root, { recursive: true, force: true })
   }
 }, 20_000)
+
+/** Two instances in one directory, the second loaded with a newer model while the first is still registering. */
+async function overlappingInstances(id: string, values = [new Map<string, unknown>(), new Map<string, unknown>()]) {
+  const root = await mkdtemp(join(tmpdir(), "acp-plugin-"))
+  const modelsFile = join(root, "models.json")
+  const offer = (...ids: string[]) => writeFile(modelsFile, JSON.stringify(ids.map((value) => ({ value, name: value }))))
+  const registering = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  const load = async (stored: Map<string, unknown>, transformed: () => Promise<void>) => {
+    let reloads = 0
+    const ctx = {
+      location: { directory: root },
+      options: { skills: false, mcp: false, logLevel: "error", servers: [{ id, command: [process.execPath, agent, "--models-file", modelsFile] }] },
+      provider: {
+        async transform() {
+          await transformed()
+          return { dispose: async () => {} }
+        },
+        async reload() {
+          reloads++
+        },
+      },
+      session: { hook: async () => ({ dispose: async () => {} }) },
+      storage: {
+        get: async (key: string) => stored.get(key),
+        set: async (key: string, value: unknown) => void stored.set(key, value),
+      },
+    } as unknown as Plugin.Context
+    const cleanup = await plugin.setup(ctx)
+    return { cleanup, reloads: () => reloads, cached: () => JSON.stringify([...stored.values()]) }
+  }
+  await offer("fast")
+  const first = await load(values[0]!, async () => {
+    registering.resolve()
+    await finish.promise
+  })
+  await registering.promise
+  await offer("fast", "newer")
+  const second = await load(values[1]!, async () => {})
+  await until(() => second.cached().includes("newer"))
+  return {
+    first,
+    finish: finish.resolve,
+    async stop() {
+      finish.resolve()
+      await first.cleanup?.()
+      await second.cleanup?.()
+      await rm(root, { recursive: true, force: true })
+    },
+  }
+}
+
+async function until(done: () => boolean) {
+  for (const deadline = performance.now() + 5_000; !done() && performance.now() < deadline;) await delay(10)
+}
+
+test("a model learned while the provider registers is published and cached", async () => {
+  const { first, finish, stop } = await overlappingInstances("during")
+  try {
+    finish()
+    await until(() => first.reloads() > 0 && first.cached().includes("newer"))
+    expect(first.reloads()).toBe(1)
+    expect(first.cached()).toContain("newer")
+  } finally {
+    await stop()
+  }
+}, 20_000)
+
+test("an instance that unloads while registering leaves its replacement's cache alone", async () => {
+  const stored = new Map<string, unknown>()
+  const { first, finish, stop } = await overlappingInstances("replaced", [stored, stored])
+  try {
+    const before = first.cached()
+    const unloaded = first.cleanup?.()
+    finish()
+    await unloaded
+    await delay(100)
+    expect(before).toContain("newer")
+    expect(first.cached()).toBe(before)
+  } finally {
+    await stop()
+  }
+}, 20_000)
