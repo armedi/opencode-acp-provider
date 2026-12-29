@@ -313,6 +313,24 @@ Model discovery runs once per agent configuration per OpenCode service process. 
 variants are learned on first selection and shared across locations and plugin reloads.
 Restarting the service refreshes discovery. Slash commands are still discovered per location.
 
+## Switching models and reverting
+
+An agent keeps its own copy of the conversation in its ACP session, so a turn normally sends only the new message.
+The plugin records how far each ACP session has followed the OpenCode conversation, also across restarts:
+
+- **Another model answered in between.** When you switch back, the turns the agent was not part of lead the next
+  prompt, marked as another model's. If that prompt is one of the agent's slash commands, they wait for the turn after.
+- **You reverted messages the agent had seen.** ACP cannot remove them from a session, so the next turn opens a new
+  one and replays the remaining conversation as text. What the agent held beyond that text, such as files it read, is
+  not carried over.
+
+Before opening a new session the plugin asks the OpenCode service whether the message is still stored, since a request
+also leaves out compacted messages. When OpenCode does not run as its background service, it goes by the request alone
+and misses a revert followed by a compaction, or of only the agent's reply. Reverting only a reply you had
+interrupted is not noticed either way.
+
+Sessions opened by an earlier version are followed from their next turn on.
+
 ## Server options
 
 | Option | Type | Meaning |
@@ -339,8 +357,8 @@ Restarting the service refreshes discovery. Slash commands are still discovered 
 | --- | --- |
 | `logLevel` | `debug`, `info` (default), `warn`, or `error`. Debug logs also go to `$OPENCODE_ACP_PROVIDER_LOG` (default `opencode-acp-provider-<uid>.log` in the OS temp directory, truncated at 10 MB). |
 | `includeSystem` | Include OpenCode's system message in the ACP prompt. Defaults to `false`; the agent uses its own instructions. Either way, the `<system-*>` blocks OpenCode puts in user messages (such as `<system-reminder>` and `<system-update>`) are always removed before the prompt reaches the agent. |
-| `historyTurns` | Turns of history replayed into a brand new ACP session. Defaults to `16`. |
-| `historyChars` | Characters of history replayed into a brand new ACP session. Defaults to `8192`. Also caps the recent conversation a `/compact` summary keeps. |
+| `historyTurns` | Messages of history replayed into a brand new ACP session. Defaults to `16`, or `128` when [catching up or replaying after a revert](#switching-models-and-reverting). |
+| `historyChars` | Characters of history replayed into a brand new ACP session. Defaults to `8192`, or `48000` when [catching up or replaying after a revert](#switching-models-and-reverting). Also caps the recent conversation a `/compact` summary keeps. |
 | `maxSessions` | Pooled ACP sessions per location, including opening ones. Defaults to `32`. At capacity the least recently used idle session closes; if none is idle, a new conversation retries after a turn finishes. |
 | `sessionIdleMs` | Idle time before a reused session closes. Defaults to `1800000` (30 minutes); `0` disables the sweep. |
 | `allowPathsOutsideCwd` | Allow the agent's `fs/read_text_file` and `fs/write_text_file` outside the session directory. Defaults to `false`. |

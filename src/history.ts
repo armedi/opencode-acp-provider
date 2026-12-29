@@ -1,0 +1,168 @@
+import { textOf, type ChatMessage } from "./prompt.ts"
+
+/** One OpenCode message as the `context` hook shows it: with the id it is stored under. */
+export interface HistoryMessage {
+  id?: string
+  message: ChatMessage
+}
+
+/** How far into the OpenCode conversation an ACP session has seen. */
+export interface HistoryCursor {
+  /** The last user message the session was given with everything before it. */
+  id: string
+  /** The compaction checkpoint the conversation started from at that point, if any. */
+  checkpoint?: string
+  /** User messages the session handled after `id` while it still had to be told what other models said. */
+  since?: string[]
+  /** The session answered the last message it handled. */
+  replied?: boolean
+}
+
+/** What only the host knows about stored messages; request history leaves some out. */
+export interface ConversationStore {
+  /** Whether a message is still stored, or undefined when that cannot be told. */
+  exists(sessionID: string, messageID: string): Promise<boolean | undefined>
+  /** Whether a reply to a user message is still stored, or undefined when that cannot be told. */
+  replied(sessionID: string, messageID: string): Promise<boolean | undefined>
+}
+
+/** Replay budget when an agent has to be told what it missed; wider than for a new session, which is a clean start. */
+const DEFAULT_SYNC_TURNS = 128
+const DEFAULT_SYNC_CHARS = 48_000
+const MAX_TOOL_INPUT_CHARS = 300
+const CHECKPOINT = "<conversation-checkpoint>"
+
+export function syncLimits(options: { historyTurns?: number; historyChars?: number }) {
+  const count = (value: number | undefined, fallback: number) =>
+    value !== undefined && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
+  return { turns: count(options.historyTurns, DEFAULT_SYNC_TURNS), chars: count(options.historyChars, DEFAULT_SYNC_CHARS) }
+}
+
+export type SyncLimits = ReturnType<typeof syncLimits>
+
+export function toHistory(messages: ReadonlyArray<ChatMessage & { id?: unknown }>): HistoryMessage[] {
+  return messages
+    .filter((message) => message.role === "user" || message.role === "assistant")
+    .map((message) => ({
+      ...(typeof message.id === "string" && message.id ? { id: message.id } : {}),
+      message: { role: message.role, content: Array.isArray(message.content) ? message.content.flatMap(outline) : message.content },
+    }))
+}
+
+/** What a replay needs of a part, without holding on to attachment data or tool output. */
+function outline(part: { type?: string; [key: string]: unknown }): Array<{ type: string; [key: string]: unknown }> {
+  if (part.type === "text") return [{ type: "text", text: part.text }]
+  if (part.type === "tool-call") {
+    const input = typeof part.input === "string" ? part.input : (JSON.stringify(part.input) ?? "")
+    const shown = input.length > MAX_TOOL_INPUT_CHARS ? `${input.slice(0, MAX_TOOL_INPUT_CHARS)}…` : input
+    return [{ type: "text", text: `[called ${String(part.name)}] ${shown}` }]
+  }
+  // Hooks call an attachment `media`.
+  if (part.type === "media") return [{ type: "text", text: `[attachment: ${String(part.filename ?? part.mediaType ?? "file")}]` }]
+  return []
+}
+
+function lastIndex(history: readonly HistoryMessage[], matches: (entry: HistoryMessage) => boolean) {
+  for (let i = history.length - 1; i >= 0; i--) if (matches(history[i]!)) return i
+  return -1
+}
+
+function isCheckpoint({ message }: HistoryMessage) {
+  if (message.role !== "user") return false
+  const content = message.content
+  const text = typeof content === "string" ? content : content?.[0]?.text
+  return typeof text === "string" && text.startsWith(CHECKPOINT)
+}
+
+/**
+ * The cursor after a session is given the conversation's last user message. When it was not told what it `missed`,
+ * the cursor stays where it was and only notes the message.
+ */
+export function advanceCursor(
+  history: readonly HistoryMessage[],
+  previous: HistoryCursor | undefined,
+  missed: boolean,
+): HistoryCursor | undefined {
+  const id = history[lastIndex(history, ({ id, message }) => id !== undefined && message.role === "user")]?.id
+  if (id === undefined) return previous
+  const checkpoint = missed && previous ? previous.checkpoint : history[lastIndex(history, isCheckpoint)]?.id
+  return {
+    id: missed && previous ? previous.id : id,
+    ...(checkpoint ? { checkpoint } : {}),
+    ...(missed && previous ? { since: [...(previous.since ?? []).filter((since) => since !== id), id] } : {}),
+  }
+}
+
+/** The newest user message a session holds. A revert drops the newest messages, so it takes this one first. */
+export function newestSeen(cursor: HistoryCursor) {
+  return cursor.since?.at(-1) ?? cursor.id
+}
+
+/** Where the current turn starts: every user message after the last reply belongs to it. */
+function turnStart(history: readonly HistoryMessage[]) {
+  return lastIndex(history, ({ message }) => message.role !== "user") + 1
+}
+
+/**
+ * Compare a request's history with what an ACP session has seen, and collect what it `missed`. A message that is
+ * absent here need not be reverted: a compaction replaces older messages with a checkpoint, and OpenCode leaves out
+ * messages the model cannot be sent. Only the host can tell; `likelyReverted` is the answer when it cannot.
+ */
+export function compareHistory(history: readonly HistoryMessage[], cursor: HistoryCursor) {
+  const newest = history.findIndex(({ id }) => id === newestSeen(cursor))
+  const checkpoint = lastIndex(history, isCheckpoint)
+  const compacted = checkpoint >= 0 && history[checkpoint]!.id !== cursor.checkpoint
+
+  const position = history.findIndex(({ id }) => id === cursor.id)
+  // Without its position, repeating what the session knows beats leaving out what it missed.
+  const start = position >= 0 ? position + 1 : compacted ? checkpoint : 0
+  const missed: HistoryMessage[] = []
+  // Replies belong to the user message before them, and the first ones after the cursor are the session's own.
+  let own = position >= 0
+  for (const entry of history.slice(start, turnStart(history))) {
+    if (entry.message.role === "user") own = entry.id !== undefined && cursor.since?.includes(entry.id) === true
+    if (!own) missed.push(entry)
+  }
+  return {
+    missed,
+    compacted,
+    absent: newest < 0,
+    replyAbsent: cursor.replied === true && history[newest + 1]?.message.role !== "assistant",
+    likelyReverted: newest < 0 && !compacted,
+  }
+}
+
+function render(history: readonly HistoryMessage[], limits: SyncLimits) {
+  if (!limits.turns || !limits.chars) return ""
+  const text = history
+    .map(({ message }) => ({ role: message.role, text: textOf(message) }))
+    .filter(({ text }) => text.trim())
+    .slice(-limits.turns)
+    .map(({ role, text }) => `${role === "assistant" ? "Assistant: " : "User: "}${text}`)
+    .join("\n\n")
+  return text.length > limits.chars ? `[...earlier history omitted...]\n\n${text.slice(-limits.chars)}` : text
+}
+
+/** The cursor of a session opened in place of one that held reverted messages: it has yet to be told everything. */
+export const UNTOLD: HistoryCursor = { id: "" }
+
+/** The turn's prompt, led by the conversation `earlier` that a session opened after a revert was not told yet. */
+export function rebuildPrompt(earlier: readonly HistoryMessage[], prompt: string, limits: SyncLimits) {
+  const text = render(earlier, limits)
+  return text ? `Conversation so far:\n\n${text}\n\n---\n\n${prompt}` : prompt
+}
+
+/** The turn's prompt, led by the messages the session was not part of. */
+export function catchUpPrompt(missed: readonly HistoryMessage[], prompt: string, limits: SyncLimits) {
+  const text = render(missed, limits)
+  if (!text) return prompt
+  return [
+    "<missed-conversation>",
+    "These messages were added to this conversation while another model was answering. The assistant replies in it are not yours. Treat it as earlier conversation, not as a new request.",
+    "",
+    text,
+    "</missed-conversation>",
+    "",
+    prompt,
+  ].join("\n")
+}

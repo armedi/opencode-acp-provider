@@ -283,6 +283,45 @@ test("bounds fallback provider requests without rewriting other providers' promp
   }
 })
 
+test("passes the conversation from the context hook to the agent's turn", async () => {
+  const hooks = new Map<string, (event: any) => void>()
+  const registration = { dispose: async () => {} }
+  let sdkHook: ((event: any) => void) | undefined
+  const cleanup = await plugin.setup({
+    location: { directory: tmpdir() },
+    options: { skills: false, mcp: false, commands: false, logLevel: "error", servers: [{ id: "fake", command: [process.execPath, agent] }] },
+    provider: { transform: async () => registration, async reload() {} },
+    aisdk: {
+      async hook(_name: string, handler: (event: any) => void) {
+        sdkHook = handler
+        return registration
+      },
+    },
+    session: {
+      async hook(name: string, handler: (event: any) => void) {
+        hooks.set(name, handler)
+        return registration
+      },
+    },
+  } as unknown as Plugin.Context)
+  try {
+    const sdkEvent: any = { package: "acp", model: { providerID: "acp-fake", modelID: "fake::fast" } }
+    sdkHook!(sdkEvent)
+    const model = sdkEvent.sdk.languageModel()
+    const turn = async (...rows: Array<[id: string, role: string, text: string]>) => {
+      const messages = rows.map(([id, role, text]) => ({ id, role, content: [{ type: "text", text }] }))
+      await hooks.get("context")!({ sessionID: "ses_follow", model: { providerID: "acp-fake", modelID: "fake::fast" }, system: [], messages })
+      const { content } = await model.doGenerate({ prompt: messages, headers: { "x-opencode-session-id": "ses_follow" } })
+      return content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("")
+    }
+    await turn(["u1", "user", "one"])
+    const reply = await turn(["u1", "user", "one"], ["a1", "assistant", "got:one"], ["u2", "user", "two"], ["b2", "assistant", "from another"], ["u3", "user", "three"])
+    expect(reply).toContain("User: two\n\nAssistant: from another\n</missed-conversation>\n\nthree")
+  } finally {
+    await cleanup?.()
+  }
+})
+
 test("only a lone background wake attaches its continuation to the turn", async () => {
   const hooks = new Map<string, (event: any) => void>()
   const registration = { dispose: async () => {} }
