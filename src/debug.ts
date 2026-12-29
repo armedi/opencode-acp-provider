@@ -19,10 +19,22 @@ const FILE_MODE = 0o600
 // Never follow a symlink planted at the log path.
 const OPEN_FLAGS = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0)
 
-let queue: Promise<void> = Promise.resolve()
-let bytes = 0
-/** undefined: not opened yet; null: the file is unusable, so logging is off. */
-let handle: FileHandle | null | undefined
+interface LogState {
+  queue: Promise<void>
+  bytes: number
+  /** undefined: not opened yet; null: the file is unusable, so logging is off. */
+  handle: FileHandle | null | undefined
+}
+
+// Outlives this module: a plugin reload drops the module, and a FileHandle collected while open is an uncaught error.
+const states = ((globalThis as Record<symbol, unknown>)[Symbol.for("opencode-acp-provider.log.v1")] ??= new Map()) as Map<string, LogState>
+let state = states.get(FILE)!
+if (!state) states.set(FILE, (state = { queue: Promise.resolve(), bytes: 0, handle: undefined }))
+// A reload opens the file again, which may have been moved or could not be opened before.
+state.queue = state.queue.then(async () => {
+  await state.handle?.close().catch(() => {})
+  state.handle = undefined
+})
 
 /**
  * Open the log, refusing a file this user does not own or that is not a
@@ -40,7 +52,7 @@ async function openLog(): Promise<FileHandle | null> {
       return null
     }
     if (process.platform !== "win32" && (info.mode & 0o077) !== 0) await file.chmod(FILE_MODE)
-    bytes = info.size
+    state.bytes = info.size
     return file
   } catch {
     await file.close().catch(() => {})
@@ -54,18 +66,19 @@ async function openLog(): Promise<FileHandle | null> {
  */
 export function debugLog(scope: string, message: string) {
   const line = `${new Date().toISOString()} ${scope} ${message}\n`
-  queue = queue
+  state.queue = state.queue
     .then(async () => {
-      if (handle === undefined) handle = await openLog()
+      if (state.handle === undefined) state.handle = await openLog()
+      const { handle } = state
       if (!handle) return
       const size = Buffer.byteLength(line)
-      if (bytes + size > MAX_BYTES) {
+      if (state.bytes + size > MAX_BYTES) {
         // O_APPEND puts the next write at the new end.
         await handle.truncate(0).catch(() => {})
-        bytes = 0
+        state.bytes = 0
       }
       await handle.write(line).catch(() => {})
-      bytes += size
+      state.bytes += size
     })
     .catch(() => {})
 }
