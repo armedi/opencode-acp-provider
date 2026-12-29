@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { SessionUpdate } from "../src/acp-client.ts"
 import type { HistoryMessage } from "../src/history.ts"
-import { AcpServerManager } from "../src/server-manager.ts"
+import { AcpServerManager, type AcpSessionStore } from "../src/server-manager.ts"
 
 const fixture = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url))
 const cleanups: Array<() => Promise<unknown>> = []
@@ -41,7 +41,16 @@ async function setup(args = ["--steering"], options: Partial<ConstructorParamete
       .filter(({ method }) => method === "session/prompt" || method === "_session/steering")
   const methods = async () => (await calls()).map(({ method }) => method)
   const prompts = async () => (await calls()).map(({ params }) => params?.prompt)
-  return { instance, methods, prompts }
+  return { instance, methods, prompts, log }
+}
+
+function memoryStore(): AcpSessionStore {
+  const entries = new Map<string, string>()
+  return {
+    get: async (key) => entries.get(key),
+    set: async (key, value) => void entries.set(key, value),
+    delete: async (key) => void entries.delete(key),
+  }
 }
 
 function step(instance: AcpServerManager, prompt: string, extra: Partial<Parameters<AcpServerManager["run"]>[0]> = {}) {
@@ -292,9 +301,9 @@ test("a message sent while another is handed over gets a step of its own", async
 })
 
 /** A conversation whose last message the agent never confirmed. */
-async function unconfirmed() {
+async function unconfirmed(options: Parameters<typeof setup>[1] = {}) {
   // The note is not history, so a zero history budget must not drop it.
-  const agent = await setup(["--steering"], { steerAnswerMs: 100, syncLimits: { turns: 0, chars: 0 } })
+  const agent = await setup(["--steering"], { steerAnswerMs: 100, syncLimits: { turns: 0, chars: 0 }, ...options })
   const history = [user("m1", "steer-me")]
   await released(agent.instance, "steer-me", { history })
   history.push({ id: "a1", message: { role: "assistant", content: [{ type: "text", text: "[called build]" }] } }, user("m2", "no answer"))
@@ -327,4 +336,67 @@ test("a command leaves the unconfirmed message for the next prompt", async () =>
   history.push({ id: "a4", message: { role: "assistant", content: "ok" } }, user("m5", "after"))
   await step(instance, "after", { history }).result
   expect((await last())[0]!.text).toBe("after")
+})
+
+test.each([
+  ["evicted", async (instance: AcpServerManager) => void (await step(instance, "other", { key: "other", sessionKey: "other" }).result)],
+  ["replaced", async (instance: AcpServerManager) => void ([...(instance as any).pools.values()][0].forgotten = true)],
+])("a new session is also asked about the unconfirmed message when the old one was %s", async (_how, lose) => {
+  const { instance, history, last } = await unconfirmed({ sessions: memoryStore(), maxSessions: 1, syncLimits: { turns: 9, chars: 999 } })
+  await lose(instance)
+  // Replayed as it was, the fake agent would hold the turn again.
+  history[0] = user("m1", "plan apple")
+  history.push(user("m3", "next"))
+  await step(instance, "no answer\n\nnext", { history }).result
+  const text = (await last())[0]!.text!
+  expect(text).toStartWith("Conversation so far:\n\nUser: plan apple")
+  expect(text.match(/no answer/g)).toHaveLength(1)
+  expect(text).toMatch(/<unconfirmed-message>[^]*no answer\n<\/unconfirmed-message>\n\nnext$/)
+
+  history.push({ id: "a3", message: { role: "assistant", content: "ok" } }, user("m4", "after"))
+  await step(instance, "after", { history }).result
+  expect((await last())[0]!.text).toBe("after")
+})
+
+test("cancels a turn that times out while no step is reading it", async () => {
+  const { instance, log } = await setup(["--steering"], { promptTimeoutMs: 300 })
+  await released(instance, "steer-me")
+  while (instance.running("ses")) await Bun.sleep(5)
+  while (!(await readFile(log, "utf8")).includes('"session/cancel"')) await Bun.sleep(5)
+})
+
+/** The agent forgot the session, and the user stops the message that found out. */
+async function stoppedWhileForgotten(instance: AcpServerManager, meanwhile = () => {}) {
+  const { client } = [...(instance as any).pools.values()][0]
+  const stop = new AbortController()
+  const cancelTurn = client.cancelTurn.bind(client)
+  client.cancelTurn = (...args: unknown[]) => {
+    client.cancelTurn = cancelTurn
+    stop.abort()
+    cancelTurn(...args)
+  }
+  const second = step(instance, "forgotten", { signal: stop.signal })
+  meanwhile()
+  expect((await second.result).stopReason).toBe("cancelled")
+}
+
+test("does not resume a forgotten session after an eviction", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "acp-steer-sessions-"))
+  cleanups.push(() => removeDir(dir))
+  const { instance } = await setup(["--steering", "--sessions-file", join(dir, "sessions.json")], { sessions: memoryStore(), maxSessions: 1 })
+  await released(instance, "steer-me")
+  const { sessionId } = [...(instance as any).pools.values()][0]
+  await stoppedWhileForgotten(instance)
+  await step(instance, "other", { key: "other", sessionKey: "other" }).result
+  await step(instance, "next").result
+  expect([...(instance as any).pools.values()][0].sessionId).not.toBe(sessionId)
+})
+
+test("a compaction queued behind the message that finds the session forgotten is not sent", async () => {
+  const { instance, prompts } = await setup()
+  await released(instance, "steer-me")
+  let compaction: ReturnType<AcpServerManager["compact"]> | undefined
+  await stoppedWhileForgotten(instance, () => void (compaction = Bun.sleep(0).then(() => instance.compact({ server: "a", key: "ses" }))))
+  expect(await compaction!).toEqual({ status: "no-session" })
+  expect(JSON.stringify(await prompts())).not.toContain("/compact")
 })
