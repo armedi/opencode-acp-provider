@@ -62,6 +62,38 @@ function outline(part: { type?: string; [key: string]: unknown }): Array<{ type:
   return []
 }
 
+/** The conversations of recent requests, without holding on to the text of more than a few long ones. */
+export function createHistoryCache(maxSessions = 64, maxChars = 8_000_000) {
+  const entries = new Map<string, { history: HistoryMessage[]; chars: number; read: boolean }>()
+  let total = 0
+  const remove = (key: string) => {
+    total -= entries.get(key)?.chars ?? 0
+    entries.delete(key)
+  }
+  return {
+    get(key: string): readonly HistoryMessage[] | undefined {
+      const entry = entries.get(key)
+      if (entry) entry.read = true
+      return entry?.history
+    },
+    set(key: string, history: HistoryMessage[]) {
+      remove(key)
+      const chars = history.reduce((sum, { message }) => sum + textOf(message).length, 0)
+      entries.set(key, { history, chars, read: false })
+      total += chars
+      for (const [oldest, { read }] of entries) {
+        if (oldest === key) break
+        // One that was not read yet belongs to a request on its way, which only the session count may cost it.
+        if (entries.size > maxSessions || (total > maxChars && read)) remove(oldest)
+      }
+    },
+    clear() {
+      entries.clear()
+      total = 0
+    },
+  }
+}
+
 function lastIndex(history: readonly HistoryMessage[], matches: (entry: HistoryMessage) => boolean) {
   for (let i = history.length - 1; i >= 0; i--) if (matches(history[i]!)) return i
   return -1

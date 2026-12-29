@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { advanceCursor, catchUpPrompt, compareHistory, rebuildPrompt, syncLimits, toHistory, type HistoryCursor } from "../src/history.ts"
+import { advanceCursor, catchUpPrompt, compareHistory, createHistoryCache, rebuildPrompt, syncLimits, toHistory, type HistoryCursor } from "../src/history.ts"
 
 const limits = syncLimits({})
 const user = (id: string, text = id) => ({ id, role: "user", content: [{ type: "text", text }] })
@@ -62,4 +62,21 @@ test("renders text, tool calls and attachments, and keeps the newest part within
   expect(missed).toContain("[...earlier history omitted...]\n\ndone\n</missed-conversation>")
   expect(missed.endsWith("\n\nnext")).toBe(true)
   expect(rebuildPrompt([], "next", limits)).toBe("next")
+})
+
+test("keeps recent conversations within a total size, and always the newest", () => {
+  const cache = createHistoryCache(2, 10)
+  const sized = (length: number) => toHistory([user("u1", "x".repeat(length))])
+  cache.set("a", sized(4))
+  cache.set("b", sized(4))
+  cache.set("a", sized(5))
+  expect(cache.get("b")).toBeDefined()
+  cache.set("c", sized(1))
+  expect(cache.get("b")).toBeUndefined()
+  expect(cache.get("a")).toBeDefined()
+  cache.set("d", sized(50))
+  expect(cache.get("a")).toBeUndefined()
+  // Not read before, so its request may still be on the way.
+  expect(cache.get("c")).toBeDefined()
+  expect(cache.get("d")).toBeDefined()
 })

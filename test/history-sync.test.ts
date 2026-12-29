@@ -16,7 +16,7 @@ type Row = [id: string, text: string]
 const KEY = "ses_sync"
 
 /** `stored` holds the ids OpenCode still has; without it the lookup is unavailable. */
-async function conversation(stored?: Set<string>) {
+async function conversation(stored?: Set<string>, onLookup = () => {}) {
   const dir = await mkdtemp(join(tmpdir(), "acp-history-"))
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   const log = join(dir, "rpc.log")
@@ -33,7 +33,7 @@ async function conversation(stored?: Set<string>) {
       defaultCwd: dir,
       sessions,
       onUnsolicited: ({ token }) => void wakes.push(token),
-      conversations: { exists: async (_key, id) => stored?.has(id), replied: async (_key, id) => stored?.has(id.replace("u", "a")) },
+      conversations: { exists: async (_key, id) => (onLookup(), stored?.has(id)), replied: async (_key, id) => stored?.has(id.replace("u", "a")) },
     })
     cleanups.push(() => instance.stop())
     await instance.initialize()
@@ -264,6 +264,61 @@ test("does not skip what was missed when a background result arrives first", asy
   const last = (await prompts()).at(-1)!.text
   expect(last).toContain("User: plan banana\n\nAssistant: ok banana\n</missed-conversation>")
   expect(last).not.toContain("Assistant: done")
+})
+
+test("still notices a revert when a background result arrives before the next prompt", async () => {
+  const { open, turn, prompts, wakes } = await conversation()
+  const instance = await open()
+  await turn(instance, u1)
+  await turn(instance, u1, a1, ["u2", "claude-background-shell"])
+  for (let i = 0; i < 100 && !wakes.length; i++) await Bun.sleep(20)
+  const wake: Row = ["u3", "Background command finished"]
+  const result = await instance.run({
+    server: "fake",
+    key: KEY,
+    prompt: { fresh: "unused", reused: "unused" },
+    continuation: wakes[0]!,
+    history: toHistory([u1, a1, wake].map(([id, text]) => ({ id, role: id.startsWith("u") ? "user" : "assistant", content: text }))),
+  })
+  expect(result.text).toContain("background done")
+  await turn(instance, u1, a1, wake, a3, u4)
+  const sent = await prompts()
+  expect(sent.at(-1)!.session).not.toBe(sent[0]!.session)
+  expect(sent.at(-1)!.text).toStartWith("Conversation so far:\n\nUser: plan apple")
+})
+
+test("a background result stopped while looking for a revert does not count as seen", async () => {
+  const stop = new AbortController()
+  const { open, turn, wakes } = await conversation(new Set(["u1"]), () => stop.abort())
+  const instance = await open()
+  await turn(instance, ["u1", "claude-background-shell"])
+  for (let i = 0; i < 100 && !wakes.length; i++) await Bun.sleep(20)
+  const [pooled] = [...(instance as any).pools.values()]
+  const before = pooled.cursor
+  const history = toHistory([checkpoint, ["u3", "Background command finished"]].map(([id, content]) => ({ id, role: "user", content })))
+  const result = await instance.run({
+    server: "fake", key: KEY, prompt: { fresh: "unused", reused: "unused" }, continuation: wakes[0]!, history, signal: stop.signal,
+  })
+  expect(stop.signal.aborted).toBe(true)
+  expect(result.stopReason).toBe("cancelled")
+  expect(pooled.cursor).toEqual(before)
+  expect(instance.running(KEY)).toBe(false)
+})
+
+test("keeps a slash command first when only the reply before it was reverted", async () => {
+  const stored = new Set(["u1", "a1"])
+  const { open, turn, prompts } = await conversation(stored)
+  const instance = await open()
+  await turn(instance, u1)
+  stored.delete("a1")
+  const command: Row = ["u2", "/compact"]
+  const history = toHistory([u1, command].map(([id, content]) => ({ id, role: "user", content })))
+  await instance.run({ server: "fake", key: KEY, sessionKey: KEY, prompt: { fresh: "x", reused: "plan apple\n\n/compact" }, history })
+  await turn(instance, u1, command, a3, u4)
+  const sent = await prompts()
+  expect(sent[1]!.session).not.toBe(sent[0]!.session)
+  expect(sent[1]!.text).toBe("/compact")
+  expect(sent[2]!.text).toBe("Conversation so far:\n\nUser: plan apple\n\n---\n\nthanks")
 })
 
 test("delivers a compaction that a background result arrives after", async () => {

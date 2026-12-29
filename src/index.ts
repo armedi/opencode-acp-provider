@@ -15,7 +15,7 @@ import {
 import { sharedAgentPool } from "./agent-pool.ts"
 import { createShim } from "./shim.ts"
 import { createConversationStore } from "./conversation-store.ts"
-import { syncLimits, toHistory, type HistoryMessage } from "./history.ts"
+import { createHistoryCache, syncLimits, toHistory } from "./history.ts"
 import { boundedMessages, historyLimits, recentConversation, textOf } from "./prompt.ts"
 import { createAcpLanguageModel } from "./language-model.ts"
 import { createMcpServer } from "./mcp-server.ts"
@@ -88,7 +88,6 @@ function providerIDFor(id: string) {
 }
 
 /** Conversations held between their `context` hook and their turn. */
-const MAX_HISTORIES = 64
 
 /** Storage key for one pooled ACP session; the manager's key is an opaque tuple. */
 function storedSessionKey(poolKey: string) {
@@ -234,7 +233,7 @@ export default Plugin.define({
     // manager reports command updates from the first `session/new` onward.
     let commandBridge: Awaited<ReturnType<typeof createCommandBridge>> | undefined
     const continuations = new Map<string, string>()
-    const histories = new Map<string, HistoryMessage[]>()
+    const histories = createHistoryCache()
     let disposed = false
     let manager: AcpServerManager
     let serverForProvider = new Map<string, string>()
@@ -619,9 +618,7 @@ export default Plugin.define({
             if (token) continuations.set(event.sessionID, token)
             else continuations.delete(event.sessionID)
             // Kept until the session's next turn, since OpenCode can retry a request without running this hook.
-            histories.delete(event.sessionID)
             histories.set(event.sessionID, toHistory(event.messages))
-            if (histories.size > MAX_HISTORIES) histories.delete(histories.keys().next().value!)
           }
           if (!nativeToolParts) {
             const includeSystem = options.includeSystem === true

@@ -15,6 +15,7 @@ import { isCmdCommand } from "./agent-command.ts"
 import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
+import { textOf } from "./prompt.ts"
 import { runSetup } from "./setup.ts"
 import {
   isUnsolicitedActivity,
@@ -516,9 +517,9 @@ export class AcpServerManager {
 
   /** What the session missed, or that it holds messages which were reverted. */
   private async followHistory(pooled: PooledSession, cursor: HistoryCursor, history: readonly HistoryMessage[]) {
-    const { missed, absent, replyAbsent, likelyReverted } = compareHistory(history, cursor)
+    const { missed, compacted, absent, replyAbsent, likelyReverted } = compareHistory(history, cursor)
     const stored = await this.stillStored(pooled.key, cursor, { message: absent, reply: replyAbsent })
-    return { missed, reverted: stored === false || (stored === undefined && likelyReverted) }
+    return { missed, compacted, reverted: stored === false || (stored === undefined && likelyReverted) }
   }
 
   /** Whether the host still has the newest message the session handled and its reply, undefined when unknown. */
@@ -1078,10 +1079,17 @@ export class AcpServerManager {
           }
           existing.active += 1
           // The agent is already answering, so what it missed waits for its next prompt.
-          const position = input.history && existing.cursor && compareHistory(input.history, existing.cursor)
+          const position = input.history && existing.cursor && (await this.followHistory(existing, existing.cursor, input.history))
+          if (existing.broken || input.signal?.aborted) {
+            turn.cancel()
+            if (!existing.broken) existing.client.cancelTurn(existing.sessionId, this)
+            existing.active = Math.max(0, existing.active - 1)
+            if (existing.broken) throw new Error(`ACP session ${existing.sessionId} is no longer usable`)
+            return { stopReason: "cancelled", text: "" }
+          }
           const behind = position !== undefined && (position.compacted || position.missed.length > 0)
-          const seen = input.history && advanceCursor(input.history, existing.cursor, behind)
-          if (seen) this.setCursor(poolKey, existing, seen)
+          // After a revert the cursor stays on the reverted message, for the next prompt to notice.
+          const seen = position?.reverted ? undefined : input.history && advanceCursor(input.history, existing.cursor, behind)
           finishStarting()
           try {
             if (key && this.startCancels.delete(key)) {
@@ -1091,7 +1099,7 @@ export class AcpServerManager {
             const result = await turn.attach(input.onUpdate, input.signal, () => {
               existing.client.cancelTurn(existing.sessionId, this)
             })
-            if (seen && result.stopReason !== "cancelled") this.markReplied(poolKey, existing, seen)
+            if (seen) this.setCursor(poolKey, existing, result.stopReason === "cancelled" ? seen : { ...seen, replied: true })
             return result
           } finally {
             existing.active = Math.max(0, existing.active - 1)
@@ -1289,10 +1297,13 @@ export class AcpServerManager {
         if (typeof input.prompt !== "string" && input.history) {
           if (fresh) {
             if (pooled.replay) {
-              prompt = input.prompt.reused
-              const earlier = compareHistory(input.history, UNTOLD).missed
-              missed = earlier.length > 0 && isCommand(prompt, state.commands)
-              if (!missed) prompt = rebuildPrompt(earlier, prompt, this.syncLimits)
+              // Reverting only a reply leaves its message in the turn, so a command need not start the whole prompt.
+              const last = input.history.at(-1)
+              const command = last?.message.role === "user" ? textOf(last.message) : ""
+              missed = input.history.length > 1 && isCommand(command, state.commands)
+              prompt = missed
+                ? command
+                : rebuildPrompt(compareHistory(input.history, UNTOLD).missed, input.prompt.reused, this.syncLimits)
             }
           } else if (position?.missed.length) {
             // An agent only recognizes a command at the start of the prompt, so what it missed waits a turn.
