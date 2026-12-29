@@ -59,7 +59,8 @@ export function defaultDetectEnv(): DetectEnv {
     },
     realPath: (file) => {
       try {
-        return realpathSync(file)
+        // The plain version drops `..` before it follows symlinks, so it can name another file than the one spawned.
+        return realpathSync.native(file)
       } catch {
         return file
       }

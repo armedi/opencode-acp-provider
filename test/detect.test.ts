@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test"
-import { win32 } from "node:path"
-import { detectAgents, resolveServers, type DetectEnv } from "../src/detect.ts"
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join, win32 } from "node:path"
+import { defaultDetectEnv, detectAgents, resolveServers, type DetectEnv } from "../src/detect.ts"
 
 function env(
   platform: NodeJS.Platform,
@@ -163,4 +165,17 @@ test("skips unusable server entries, which claim no id", () => {
   expect(resolveServers(unusable, true, () => detected)).toEqual(detected)
   // A list that was written, even wrongly, is not the zero-configuration case.
   expect(resolveServers(unusable, undefined, () => detected)).toEqual([])
+})
+
+test.skipIf(process.platform === "win32")("resolves a path the way the system does when a symlink comes before ..", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "acp-detect-")))
+  try {
+    await mkdir(join(root, "tools", "current"), { recursive: true })
+    await mkdir(join(root, "tools", "bin"))
+    await writeFile(join(root, "tools", "bin", "grok"), "")
+    await symlink(join(root, "tools", "current"), join(root, "link"))
+    expect(defaultDetectEnv().realPath(`${root}/link/../bin/grok`)).toBe(join(root, "tools", "bin", "grok"))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
