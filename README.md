@@ -327,7 +327,7 @@ Slash commands are discovered per location.
 | `cwd` | `string` | Working directory for the agent process and its sessions. When unset, sessions use the OpenCode location, and the process starts in the home directory if it is shared across directories (else in the OpenCode location). |
 | `env` | `object` | Extra environment variables for the agent process, including any API key the agent reads. |
 | `share` | `boolean` | Share one agent process across OpenCode directories. Defaults to `true`. Set `false` for an agent that serves one directory per process. See [Agent processes](#agent-processes). |
-| `models` | `string[]` | Optional allowlist of model ids to expose. An agent without a model selector only exposes `default`. |
+| `models` | `string[]` | Optional allowlist of model ids to expose. When the agent offers none of them, it is asked again for about two minutes; after that a reload is needed. An agent without a model selector only exposes `default`. |
 | `model` | `string` | Default ACP model for the server. If the agent has no ACP model selector, omit this or use `default`. |
 | `effort` | `string` | Default ACP reasoning effort for sessions without a `#variant`, e.g. `low`, `medium`, or `high`. Per-model variants override this. |
 | `mode` | `string` | ACP session mode applied to pooled sessions, e.g. `accept-edits`, `auto`, or `plan`. |
