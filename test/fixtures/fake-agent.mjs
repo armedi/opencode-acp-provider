@@ -98,8 +98,11 @@ function optionsFor(sessionId) {
   const selection = sessionSelections.get(sessionId) ?? { model: "fast", effort: "medium" }
   // Like Antigravity's orchestrator models, `--effortless-model` offers no effort select.
   const effortless = selection.model === argument("--effortless-model")
+  // `--models-file` holds the model options and is read per session, so a test can change them while the agent runs.
+  const modelsFile = argument("--models-file")
   return configOptions.filter((option) => !effortless || option.category !== "thought_level").map((option) => ({
     ...option,
+    options: option.category === "model" && modelsFile ? JSON.parse(readFileSync(modelsFile, "utf8")) : option.options,
     id: option.category === "model" ? argument("--model-option-id") ?? option.id : option.id,
     currentValue: option.category === "model" ? selection.model : selection.effort,
   }))
@@ -217,7 +220,8 @@ function handle(message) {
         })
       }
       const value = message.params?.value
-      const accepted = ["fast", "slow"].includes(value) || String(value).startsWith("extra-")
+      const offered = optionsFor(message.params?.sessionId).find((option) => option.category === "model").options
+      const accepted = offered.some((option) => option.value === value) || String(value).startsWith("extra-")
       if (message.params?.configId === modelOption && !accepted) {
         return send({
           jsonrpc: "2.0",

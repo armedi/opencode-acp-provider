@@ -91,6 +91,8 @@ export interface AcpServerState {
   config: AcpServerConfig
   client?: AcpClient
   models: AcpModelInfo[]
+  /** The part of `models` that every directory shares; the rest was offered later, to this directory only. */
+  sharedModels: AcpModelInfo[]
   defaultModel?: string
   modelConfigID?: string
   /** Reasoning effort levels advertised by the agent, excluding the implicit default. */
@@ -390,6 +392,7 @@ export class AcpServerManager {
       this.servers.set(config.id, {
         config,
         models: [],
+        sharedModels: [],
         efforts: [],
         initialized: false,
       })
@@ -484,16 +487,55 @@ export class AcpServerManager {
   private learnEfforts(state: AcpServerState, model: string | undefined, client: AcpClient, sessionId: string) {
     const id = model ?? state.defaultModel
     const catalog = this.catalogs.get(state.config.id)?.catalog
-    const current = catalog?.models.find((candidate) => candidate.id === id)
-    if (!catalog || !current || current.efforts !== undefined) return
+    if (!catalog) return
+    const directory = this.directoryFor(state.config)
+    const later = catalog.later.get(directory) ?? []
+    const shared = catalog.models.find((candidate) => candidate.id === id)
+    const current = shared ?? later.find((candidate) => candidate.id === id)
+    if (!current || current.efforts !== undefined) return
     const observed = client.observedEffort(sessionId)
     if (!observed) return
     const efforts = effortLevels(observed.config?.values ?? [])
-    catalog.models = catalog.models.map((candidate) =>
-      candidate === current ? { ...current, efforts, ...(observed.defaultValue ? { defaultEffort: observed.defaultValue } : {}) } : candidate,
-    )
+    const learned = { ...current, efforts, ...(observed.defaultValue ? { defaultEffort: observed.defaultValue } : {}) }
+    const replace = (models: AcpModelInfo[]) => models.map((candidate) => candidate === current ? learned : candidate)
+    if (shared) catalog.models = replace(catalog.models)
+    else catalog.later.set(directory, replace(later))
     this.log("debug", `ACP model "${id}" offers effort levels: ${efforts.join(", ") || "none"}`)
     for (const onModels of catalog.onModels) onModels()
+  }
+
+  /**
+   * Add models the agent did not offer when the shared catalog was read, for example before a login. They
+   * are kept per directory because an agent may offer different models in each. Models missing from a later
+   * answer stay until the service restarts, plugin reloads included: the answer may be short only for a
+   * moment, and removing a model breaks the OpenCode sessions that use it.
+   */
+  private addModels(state: AcpServerState, catalog: AcpCatalog | undefined, models: readonly AcpModelInfo[]) {
+    // Without a model selector the catalog holds a stand-in, and nothing else could be selected.
+    if (!catalog?.modelConfigID) return
+    const directory = this.directoryFor(state.config)
+    const later = catalog.later.get(directory) ?? []
+    const known = new Set([...catalog.models, ...later].map((model) => model.id))
+    const added = models.filter((model) => !known.has(model.id))
+    if (!added.length) return
+    catalog.later.set(directory, [...later, ...added])
+    this.log(
+      "info",
+      `ACP server "${state.config.id}" offers ${added.length} more model(s): ${added.map((model) => model.id).join(", ")}`,
+    )
+    for (const onModels of catalog.onModels) onModels()
+  }
+
+  /** The directory this location's sessions run in. */
+  directoryFor(config: AcpServerConfig) {
+    return config.cwd ?? this.defaultCwd
+  }
+
+  private visibleModels(config: AcpServerConfig, catalog: AcpCatalog) {
+    const allow = config.models?.length ? new Set(config.models) : undefined
+    const visible = (models: AcpModelInfo[]) => allow ? models.filter((model) => allow.has(model.id)) : models
+    const sharedModels = visible(catalog.models)
+    return { sharedModels, models: [...sharedModels, ...visible(catalog.later.get(this.directoryFor(config)) ?? [])] }
   }
 
   private forgetCatalog(server: string) {
@@ -629,6 +671,7 @@ export class AcpServerManager {
         additionalDirectories: this.sessionDirectories(state.config, pooled.client),
         owner: this,
         onCommands: (commands) => this.recordCommands(state, commands),
+        onModels: (models) => this.addModels(state, this.catalogs.get(state.config.id)?.catalog, models),
         ...callbacks,
       })
       .catch((error) => {
@@ -821,6 +864,7 @@ export class AcpServerManager {
             modelConfigID: session.modelConfigID,
             efforts: effortLevels(session.efforts ?? []),
             effortConfigID: session.effort?.configId,
+            later: new Map(),
             onModels: new Set(),
           }
         })
@@ -831,15 +875,33 @@ export class AcpServerManager {
       }
       const catalog = await discovery
       this.assertLive()
-      const allow = config.models?.length ? new Set(config.models) : undefined
-      const visible = () => allow ? catalog.models.filter((model) => allow.has(model.id)) : catalog.models
-      const models = visible()
+      // Without a match for `models` this is a retry, which has to ask the agent what it offers now.
+      if (cached && (this.discoverCommands || !this.visibleModels(config, catalog).models.length)) {
+        await this.withDiscoverySession(state, client, (session) => this.addModels(state, catalog, session.models)).catch(
+          (error) => {
+            this.log("debug", `could not discover ACP commands for "${config.id}": ${errorMessage(error)}`)
+          },
+        )
+        this.assertLive()
+      }
+      const { models, sharedModels } = this.visibleModels(config, catalog)
       if (!catalog.modelConfigID && config.model && config.model !== catalog.defaultModel) {
         state.retryable = false
         throw new Error(`ACP server "${config.id}" does not expose an ACP model selector; use "default" or omit "model"`)
       }
+      state.efforts = catalog.efforts
+      const onModels = () => {
+        const visible = this.visibleModels(config, catalog)
+        if (!visible.models.length) return
+        Object.assign(state, visible)
+        state.error = undefined
+        this.onModels?.(config.id)
+      }
+      // Before the check below: an agent can offer a listed model later.
+      this.forgetCatalog(config.id)
+      catalog.onModels.add(onModels)
+      this.catalogs.set(config.id, { catalog, onModels })
       if (!models.length) {
-        state.retryable = false
         throw new Error(`ACP server "${config.id}" advertised no model matching "models" (${config.models?.join(", ")})`)
       }
       if (config.model && !models.some((model) => model.id === config.model)) {
@@ -848,24 +910,11 @@ export class AcpServerManager {
           `ACP server "${config.id}" does not advertise the configured model "${config.model}"; it will be sent anyway`,
         )
       }
-      if (cached && this.discoverCommands) {
-        await this.withDiscoverySession(state, client, () => {}).catch((error) => {
-          this.log("debug", `could not discover ACP commands for "${config.id}": ${errorMessage(error)}`)
-        })
-        this.assertLive()
-      }
-      state.models = visible()
+      state.models = models
+      state.sharedModels = sharedModels
       state.defaultModel = catalog.defaultModel
       state.modelConfigID = catalog.modelConfigID
-      state.efforts = catalog.efforts
       state.effortConfigID = catalog.effortConfigID
-      const onModels = () => {
-        state.models = visible()
-        this.onModels?.(config.id)
-      }
-      this.forgetCatalog(config.id)
-      catalog.onModels.add(onModels)
-      this.catalogs.set(config.id, { catalog, onModels })
       state.initialized = true
       state.error = undefined
       this.log("info", `ACP server "${config.id}" ready with ${models.length} model(s)`)
@@ -942,6 +991,7 @@ export class AcpServerManager {
           additionalDirectories: this.sessionDirectories(state.config, client),
           owner: this,
           onCommands: (commands) => this.recordCommands(state, commands),
+          onModels: (models) => this.addModels(state, this.catalogs.get(state.config.id)?.catalog, models),
         })
         if (this.disposed) {
           await client.closeSession(session.sessionId, this).catch(() => {})
@@ -1076,6 +1126,7 @@ export class AcpServerManager {
                 additionalDirectories: this.sessionDirectories(state.config, client),
                 owner: this,
                 onCommands: (commands) => this.recordCommands(state, commands),
+                onModels: (models) => this.addModels(state, this.catalogs.get(state.config.id)?.catalog, models),
                 ...callbacks,
               })
               sessionIdRef.id = session.sessionId

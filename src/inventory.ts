@@ -16,6 +16,8 @@ export interface AcpCatalog extends AcpInventory {
   defaultModel?: string
   modelConfigID?: string
   effortConfigID?: string
+  /** Models offered only after the catalog was read, by the directory they were offered in. */
+  later: Map<string, AcpModelInfo[]>
   onModels: Set<() => void>
 }
 
@@ -85,10 +87,16 @@ export function parseInventory(value: unknown): AcpInventory | undefined {
   return { models, efforts }
 }
 
-export async function readInventory(storage: Storage | undefined, config: AcpServerConfig) {
+function localInventoryKey(config: AcpServerConfig, directory: string) {
+  return `${inventoryKey(config)}/${createHash("sha256").update(directory).digest("hex")}`
+}
+
+/** The inventory cached for `directory` when it was offered models of its own, else the shared one. */
+export async function readInventory(storage: Storage | undefined, config: AcpServerConfig, directory?: string) {
   if (!storage) return undefined
   try {
-    return parseInventory(await storage.get(inventoryKey(config)))
+    const local = directory === undefined ? undefined : parseInventory(await storage.get(localInventoryKey(config, directory)))
+    return local ?? parseInventory(await storage.get(inventoryKey(config)))
   } catch {
     return undefined
   }
@@ -101,4 +109,17 @@ export async function writeInventory(storage: Storage | undefined, config: AcpSe
     models: inventory.models,
     efforts: inventory.efforts,
   })
+}
+
+/** Cache the list of a directory with models of its own. Without an inventory, drop what was cached for it. */
+export async function writeLocalInventory(
+  storage: Storage | undefined,
+  config: AcpServerConfig,
+  directory: string,
+  inventory: AcpInventory | undefined,
+) {
+  if (!storage) return
+  const key = localInventoryKey(config, directory)
+  if (inventory) await storage.set(key, { v: VERSION, models: inventory.models, efforts: inventory.efforts })
+  else if (await storage.get(key)) await storage.set(key, null)
 }
